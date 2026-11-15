@@ -1,5 +1,6 @@
-﻿// cumian_v1 : GPU 쪽 커널 함수 + main 이 부르는 창구 함수
+﻿// cumian_v2 : GPU 쪽 커널 함수 + main 이 부르는 창구 함수
 // v1 (메모리) : 1·2단계는 z 한 장짜리 버퍼에 쓰고, 렌더는 "띠 번호 표 + 띠 배열" 에서 2차 공분산을 읽음
+// v2 (교차점 재사용) : 교차점(0<->1 간선 중점)을 직선별 목록으로 한 번만 찾아 두고, 1·2단계는 목록만 읽음
 #include <cuda_runtime.h>
 #include <math.h>
 
@@ -99,9 +100,84 @@ __device__ void dEigSorted(const float* c, float lam[3], float E[3][3], int o[3]
 }
 
 
+// ==================== (v2) 교차점 재사용 : 직선별 교차점 목록 ====================
+// 격자의 "직선" = 한 축 방향으로 쭉 뻗은 격자점 한 줄.  축 a 의 직선은 나머지 두 좌표 (pb, pc) 로 정해짐
+// 직선 위 간선 [i, i+1] 이 0<->1 이면 교차점 -> 그 직선의 목록에 i 를 오름차순으로 적어 둠
+//
+//   직선 번호  = 축 시작번호[a] + pc * DIM[b] + pb      (b = (a+1)%3, c = (a+2)%3 : 1·2단계 루프와 같은 순서)
+//   lineStart[직선 번호] ~ lineStart[직선 번호 + 1] - 1  = 그 직선의 교차점이 linePos 에서 차지하는 자리
+//   linePos[k]          = 교차점 간선의 시작 위치 i (축 a 좌표)
+//
+//   예) z축 직선 (x=5, y=7) :  0 0 1 1 1 0 0  ->  간선 1(0->1), 4(1->0) 이 교차 -> 목록 [1, 4]
+//
+// 1·2단계는 기존과 같은 순서 (축 a -> pb -> pc -> i 오름차순) 로 돌되,
+// "i 를 전부 훑으며 v0 + v1 == 1 검사" 대신 "목록에 있는 i 만" 본다
+// -> 기존에 아무것도 더하지 않던 간선만 건너뛰므로 더하는 순서와 값이 기존과 같음
+
+// 축 a 의 직선들이 직선 번호에서 시작하는 자리 (축 0 직선 -> 축 1 직선 -> 축 2 직선 순서로 이어 붙임)
+__device__ int dLineBase(int a) {
+	if (a == 0) return 0;
+	if (a == 1) return VOLY * VOLZ;                 // 축 0 직선 개수 = DIM[1] * DIM[2]
+	return VOLY * VOLZ + VOLZ * VOLX;               // + 축 1 직선 개수 = DIM[2] * DIM[0]
+}
+
+// 직선 번호 id -> 축 a 와 (pb, pc)
+__device__ void dLineDecode(int id, int* a, int* pb, int* pc) {
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	int n0 = VOLY * VOLZ, n1 = VOLZ * VOLX;
+	int aa, local;
+	if (id < n0) { aa = 0; local = id; }
+	else if (id < n0 + n1) { aa = 1; local = id - n0; }
+	else { aa = 2; local = id - n0 - n1; }
+	int b = (aa + 1) % 3;
+	*a = aa;
+	*pb = local % DIM[b];
+	*pc = local / DIM[b];
+}
+
+// 목록 만들기 1 : 직선마다 교차점 개수 세기 (스레드 하나 = 직선 하나)
+__global__ void K_LineCount(const unsigned char* vol, int* lineCount, int nLines) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= nLines) return;
+	int a, pb, pc;
+	dLineDecode(id, &a, &pb, &pc);
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	int b = (a + 1) % 3, c = (a + 2) % 3;
+	int n = 0;
+	for (int i = 0; i + 1 <= DIM[a] - 1; i++) {
+		int q0[3], q1[3];
+		q0[a] = i;     q0[b] = pb; q0[c] = pc;
+		q1[a] = i + 1; q1[b] = pb; q1[c] = pc;
+		int v0 = dVoxel(vol, q0[0], q0[1], q0[2]);
+		int v1 = dVoxel(vol, q1[0], q1[1], q1[2]);
+		if (v0 + v1 == 1) n++;
+	}
+	lineCount[id] = n;
+}
+
+// 목록 만들기 2 : 직선마다 교차점 위치 i 를 자기 자리에 오름차순으로 적기 (스레드 하나 = 직선 하나)
+__global__ void K_LineFill(const unsigned char* vol, const int* lineStart, short* linePos, int nLines) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= nLines) return;
+	int a, pb, pc;
+	dLineDecode(id, &a, &pb, &pc);
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	int b = (a + 1) % 3, c = (a + 2) % 3;
+	int k = lineStart[id];
+	for (int i = 0; i + 1 <= DIM[a] - 1; i++) {
+		int q0[3], q1[3];
+		q0[a] = i;     q0[b] = pb; q0[c] = pc;
+		q1[a] = i + 1; q1[b] = pb; q1[c] = pc;
+		int v0 = dVoxel(vol, q0[0], q0[1], q0[2]);
+		int v1 = dVoxel(vol, q1[0], q1[1], q1[2]);
+		if (v0 + v1 == 1) { linePos[k] = (short)i; k++; }
+	}
+}
+
 // 1단계 : 격자점마다 정육면체 창 안 간선 중점으로 가우시안 가중 PCA -> 1차 공분산 (z 한 장, 스레드 하나 = 격자점 하나)
 // (v1) covA = z 한 장짜리 버퍼. 칸 번호만 장 안 번호 (y * VOLX + x), z 는 그대로 볼륨 좌표
-__global__ void K_Step1(const unsigned char* vol, float* covA, int z, int R, float sigma) {
+// (v2) 간선을 전부 훑는 대신 직선 목록에서 창 안의 교차점만 읽음
+__global__ void K_Step1(const int* lineStart, const short* linePos, float* covA, int z, int R, float sigma) {
 	int id = blockIdx.x * blockDim.x + threadIdx.x;
 	if (id >= VOLX * VOLY) return;
 	int x = id % VOLX, y = id / VOLX;
@@ -119,14 +195,14 @@ __global__ void K_Step1(const unsigned char* vol, float* covA, int z, int R, flo
 				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
 				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
 
-				for (int i = xq[a] - R; i < xq[a] + R; i++) {
-					if (i < 0) continue; if (i + 1 > DIM[a] - 1) continue;
-					int q0[3], q1[3];
-					q0[a] = i;     q0[b] = pb; q0[c] = pc;
-					q1[a] = i + 1; q1[b] = pb; q1[c] = pc;
-					int v0 = dVoxel(vol, q0[0], q0[1], q0[2]);
-					int v1 = dVoxel(vol, q1[0], q1[1], q1[2]);
-					if (v0 + v1 != 1) continue;
+				// (v2) 이 직선의 교차점 중 창 범위 [xq[a] - R, xq[a] + R) 안의 것만 (기존 i 루프와 같은 범위·순서)
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < xq[a] - R) continue;
+					if (i >= xq[a] + R) break;          // 오름차순이므로 여기서 끝
+					int q0[3];
+					q0[a] = i; q0[b] = pb; q0[c] = pc;
 
 					float r[3];
 					r[0] = (float)(q0[0] - x); r[1] = (float)(q0[1] - y); r[2] = (float)(q0[2] - z);
@@ -156,7 +232,8 @@ __global__ void K_Step1(const unsigned char* vol, float* covA, int z, int R, flo
 // 2단계 : 1차 법선 n0 로 눕힌 3시그마 타원체 안 간선 중점으로 가중 PCA -> 2차 공분산 (z 한 장, 1회)
 // (base) 1차 법선을 못 믿는 곳(1차 rho 가 큰 곳)은 타원체를 구 쪽으로 섞는다 : 섞는 비율 s = smoothstep(rhoLo, rhoHi, rho)
 // (v1) covA, covB = z 한 장짜리 버퍼. 2단계가 1차에서 읽는 곳은 자기 격자점 하나뿐이라 한 장이면 충분
-__global__ void K_Step2(const unsigned char* vol, const float* covA, float* covB, int z,
+// (v2) 간선을 전부 훑는 대신 직선 목록에서 상자 안의 교차점만 읽음
+__global__ void K_Step2(const int* lineStart, const short* linePos, const float* covA, float* covB, int z,
 	float sn, float st, float sr, float rhoLo, float rhoHi) {
 	int id = blockIdx.x * blockDim.x + threadIdx.x;
 	if (id >= VOLX * VOLY) return;
@@ -202,7 +279,7 @@ __global__ void K_Step2(const unsigned char* vol, const float* covA, float* covB
 	float W = 0, M[3] = { 0, 0, 0 };                            // W = Σw, M = Σw r
 	float Sxx = 0, Syy = 0, Szz = 0, Sxy = 0, Sxz = 0, Syz = 0;  // Σw r rᵀ 6성분
 
-	// 축 a 방향 간선 [i, i+1] 을 상자 안에서 전부 훑음
+	// 축 a 방향 직선을 상자 안에서 전부 훑음
 	for (int a = 0; a < 3; a++) {
 		int b = (a + 1) % 3, c = (a + 2) % 3;
 		int Kb = (int)floorf(e[b]);
@@ -214,14 +291,14 @@ __global__ void K_Step2(const unsigned char* vol, const float* covA, float* covB
 				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
 				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
 
-				for (int i = i0; i <= i1; i++) {
-					if (i < 0) continue; if (i + 1 > DIM[a] - 1) continue;
-					int q0[3], q1[3];
-					q0[a] = i;     q0[b] = pb; q0[c] = pc;
-					q1[a] = i + 1; q1[b] = pb; q1[c] = pc;
-					int v0 = dVoxel(vol, q0[0], q0[1], q0[2]);
-					int v1 = dVoxel(vol, q1[0], q1[1], q1[2]);
-					if (v0 + v1 != 1) continue;          // 0<->1 전이 간선만
+				// (v2) 이 직선의 교차점 중 상자 범위 [i0, i1] 안의 것만 (기존 i 루프와 같은 범위·순서)
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < i0) continue;
+					if (i > i1) break;                   // 오름차순이므로 여기서 끝
+					int q0[3];
+					q0[a] = i; q0[b] = pb; q0[c] = pc;
 
 					// 교점 = 간선 중점, 격자점 기준 상대좌표
 					float r[3];
@@ -403,17 +480,27 @@ void GpuSetDim(int volx, int voly, int volz, int byCount, int bxCount) {
 	hVOLX = volx; hVOLY = voly;
 }
 
+// (v2) 목록 만들기 1 실행 (직선 전체)
+void GpuLineCount(const unsigned char* d_vol, int* d_lineCount, int nLines) {
+	K_LineCount << <(nLines + 255) / 256, 256 >> > (d_vol, d_lineCount, nLines);
+}
+
+// (v2) 목록 만들기 2 실행 (직선 전체)
+void GpuLineFill(const unsigned char* d_vol, const int* d_lineStart, short* d_linePos, int nLines) {
+	K_LineFill << <(nLines + 255) / 256, 256 >> > (d_vol, d_lineStart, d_linePos, nLines);
+}
+
 // 1단계 실행 (z 한 장)
-void GpuStep1(const unsigned char* d_vol, float* d_Aslice, int z, int R, float sigma) {
+void GpuStep1(const int* d_lineStart, const short* d_linePos, float* d_Aslice, int z, int R, float sigma) {
 	int n = hVOLX * hVOLY;
-	K_Step1 << <(n + 255) / 256, 256 >> > (d_vol, d_Aslice, z, R, sigma);
+	K_Step1 << <(n + 255) / 256, 256 >> > (d_lineStart, d_linePos, d_Aslice, z, R, sigma);
 }
 
 // 2단계 실행 (z 한 장, 1회)
-void GpuStep2(const unsigned char* d_vol, const float* d_Aslice, float* d_Bslice, int z,
+void GpuStep2(const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
 	float sn, float st, float sr, float rhoLo, float rhoHi) {
 	int n = hVOLX * hVOLY;
-	K_Step2 << <(n + 255) / 256, 256 >> > (d_vol, d_Aslice, d_Bslice, z, sn, st, sr, rhoLo, rhoHi);
+	K_Step2 << <(n + 255) / 256, 256 >> > (d_lineStart, d_linePos, d_Aslice, d_Bslice, z, sn, st, sr, rhoLo, rhoHi);
 }
 
 // 렌더 실행 (화면 전체)

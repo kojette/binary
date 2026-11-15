@@ -1,5 +1,6 @@
-﻿// main_v1 : 데이터 3개를 차례로 읽어 이진화 -> 전처리(장 단위) -> 렌더 -> 저장
+﻿// main_v2 : 데이터 3개를 차례로 읽어 이진화 -> 교차점 목록 -> 전처리(장 단위) -> 렌더 -> 저장 -> v1 사진과 비교
 // v1 (메모리) : 1·2단계를 z 한 장씩 돌리고, 2차 공분산은 띠 안 격자점만 저장 (띠 번호 표 + 띠 배열)
+// v2 (교차점 재사용) : 교차점을 직선별 목록으로 한 번만 찾아 두고 1·2단계는 목록만 읽음. 결과는 v1 과 같아야 함
 #include <GL/glut.h>
 #include <iostream>
 #include <fstream>
@@ -33,7 +34,8 @@ const int   FILE_Z[FILE_COUNT] = { 225, 300, 552 };      // 파일 크기 ÷ (51
 //  뼈 문턱 250 HU (250 / 300 / 350 비교 후 고정. 2·3 은 히스토그램에 뼈 봉우리가 없어 골짜기를 못 찾음)
 const int   FILE_ISO_HU[FILE_COUNT] = { 120, 250, 250 };
 const int   FILE_HU_OFS[FILE_COUNT] = { 0, 1024, 0 };
-const char* OUT_NAME = "v1";    // 저장 이름 : 데이터번호_v1_slice_base.bmp
+const char* OUT_NAME = "v2";    // 저장 이름 : 데이터번호_v2_slice_base.bmp
+const char* REF_NAME = "v1";    // (v2) 비교 대상 : 같은 폴더의 데이터번호_v1_slice_base.bmp (v1 결과 사진)
 // 시점 (파일별) : eye = at(볼륨 중심) + EYE_OFS, 화면 위쪽 = UP, 픽셀 하나 = PIXEL 칸
 //  1 bighead : 기존 시점 그대로 (비교용)
 //  2·3       : 정면 (몸 앞 = y 작은 쪽에서 +y 로 바라봄, 머리 = z 0 쪽이 화면 위)
@@ -80,11 +82,18 @@ float* Bslice = 0;          // d_Bslice 를 CPU 로 꺼내 띠를 고르는 자�
 int* d_idx = 0;             // 격자점마다 띠 번호 (띠 밖 = -1), 볼륨 전체
 float* d_P = 0;             // 띠 안 격자점의 2차 공분산 6성분만 차곡차곡 : d_P[띠 번호 * 6 + k]
 int M_BAND = 0;             // 띠 안 격자점 개수
+// (v2) 직선별 교차점 목록 : 전처리 동안만 씀
+int* d_lineStart = 0;       // 직선마다 목록 시작 자리 (직선 개수 + 1 칸, 마지막 칸 = 교차점 총수)
+short* d_linePos = 0;       // 모든 직선의 교차점 위치 i 를 이어 붙인 배열
+int N_LINES = 0;            // 직선 개수 = Y*Z + Z*X + X*Y
+int N_CROSS = 0;            // 교차점 총수
 
-// cumian_v1.cu 의 창구 함수
+// cumian_v2.cu 의 창구 함수
 void GpuSetDim(int volx, int voly, int volz, int byCount, int bxCount);   // (2차_4차) 볼륨 크기를 GPU 상수로
-void GpuStep1(const unsigned char* d_vol, float* d_Aslice, int z, int R, float sigma);        // 1단계 (z 한 장)
-void GpuStep2(const unsigned char* d_vol, const float* d_Aslice, float* d_Bslice, int z,
+void GpuLineCount(const unsigned char* d_vol, int* d_lineCount, int nLines);                   // (v2) 직선마다 교차점 개수
+void GpuLineFill(const unsigned char* d_vol, const int* d_lineStart, short* d_linePos, int nLines);   // (v2) 직선마다 교차점 위치
+void GpuStep1(const int* d_lineStart, const short* d_linePos, float* d_Aslice, int z, int R, float sigma);   // 1단계 (z 한 장)
+void GpuStep2(const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
 	float sn, float st, float sr, float rhoLo, float rhoHi);                                      // 2단계 (z 한 장)
 void GpuRender(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_P, unsigned char* d_img,
 	const float eye[3], const float u[3], const float v[3], const float w[3], float pixel);      // 렌더 (띠 배열에서 읽음)
@@ -133,7 +142,6 @@ void GenBlocks() { //수정A-2: 29, 32, 32에서 각각 B~_COUNT
 				// 저장한다.
 				bM[((size_t)bz * BY_COUNT + by) * BX_COUNT + bx] = max_value;
 			}
-	printf("max = %d \n", bM[(14 * BY_COUNT + 16) * BX_COUNT + 16]);
 }
 
 // 사진 저장 (BMP)
@@ -201,6 +209,36 @@ void Render() {
 		GL_UNSIGNED_BYTE, &MyTexture[0][0][0]);
 }
 
+// (v2) 교차점 목록 만들기 : 직선마다 개수 세기 (GPU) -> 시작 자리 = 앞 직선들 개수의 누적합 (CPU) -> 위치 적기 (GPU)
+//  직선 번호 순서 = 축 0(x) 직선 Y*Z 개 -> 축 1(y) 직선 Z*X 개 -> 축 2(z) 직선 X*Y 개
+void BuildLines() {
+	N_LINES = VOLY * VOLZ + VOLZ * VOLX + VOLX * VOLY;
+
+	// 1) 직선마다 교차점 개수 (GPU)
+	int* d_lineCount = 0;
+	CudaCheck(cudaMalloc(&d_lineCount, (size_t)N_LINES * sizeof(int)), "d_lineCount 할당");
+	GpuLineCount(d_vol, d_lineCount, N_LINES);
+	CudaCheck(cudaGetLastError(), "목록 개수 실행");
+	std::vector<int> lineCount(N_LINES);
+	CudaCheck(cudaMemcpy(lineCount.data(), d_lineCount, (size_t)N_LINES * sizeof(int), cudaMemcpyDeviceToHost), "개수 복사");
+	CudaCheck(cudaFree(d_lineCount), "d_lineCount 해제");
+
+	// 2) 시작 자리 = 누적합 (CPU) : lineStart[0] = 0, lineStart[k + 1] = lineStart[k] + lineCount[k]
+	std::vector<int> lineStart(N_LINES + 1);
+	lineStart[0] = 0;
+	for (int k = 0; k < N_LINES; k++)
+		lineStart[k + 1] = lineStart[k] + lineCount[k];
+	N_CROSS = lineStart[N_LINES];
+
+	// 3) 위치 적기 (GPU)
+	CudaCheck(cudaMalloc(&d_lineStart, (size_t)(N_LINES + 1) * sizeof(int)), "d_lineStart 할당");
+	CudaCheck(cudaMemcpy(d_lineStart, lineStart.data(), (size_t)(N_LINES + 1) * sizeof(int), cudaMemcpyHostToDevice), "시작 자리 복사");
+	CudaCheck(cudaMalloc(&d_linePos, (size_t)N_CROSS * sizeof(short) + 2), "d_linePos 할당");   // +2 : 교차점 0개여도 할당되도록
+	GpuLineFill(d_vol, d_lineStart, d_linePos, N_LINES);
+	CudaCheck(cudaGetLastError(), "목록 위치 실행");
+	CudaCheck(cudaDeviceSynchronize(), "목록 완료");
+}
+
 // (v1) 전처리 : z 한 장씩 1단계 -> 2단계 -> 그 장의 띠만 골라 이어 붙이기
 //  장 z 에서 2단계가 1차 공분산을 읽는 곳은 "자기 격자점" 하나뿐 (이웃은 이진 볼륨에서 읽음)
 //  -> 1차 공분산은 그 장 것만 있으면 된다 = 장 버퍼 하나로 충분
@@ -215,15 +253,17 @@ void Preprocess() {
 	M_BAND = 0;
 
 	auto preStart = std::chrono::high_resolution_clock::now();
+	BuildLines();   // (v2) 교차점 목록 (전처리 시간에 포함)
+	auto lineEnd = std::chrono::high_resolution_clock::now();
 	for (int z = 0; z < VOLZ; z++) {
 		// 장 버퍼 비우기 : 기존의 "볼륨 전체를 0 으로 초기화" 와 같은 역할 (띠 밖 = 0)
 		CudaCheck(cudaMemset(d_Aslice, 0, sliceBytes), "A 장 초기화");
 		CudaCheck(cudaMemset(d_Bslice, 0, sliceBytes), "B 장 초기화");
 
 		// 1단계 -> 2단계 (같은 장)
-		GpuStep1(d_vol, d_Aslice, z, R_KER, SIGMA);
+		GpuStep1(d_lineStart, d_linePos, d_Aslice, z, R_KER, SIGMA);
 		CudaCheck(cudaGetLastError(), "1단계 실행");
-		GpuStep2(d_vol, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI);
+		GpuStep2(d_lineStart, d_linePos, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI);
 		CudaCheck(cudaGetLastError(), "2단계 실행");
 
 		// 그 장의 2차 공분산을 CPU 로 (cudaMemcpy 는 앞의 커널이 끝날 때까지 기다림)
@@ -248,8 +288,16 @@ void Preprocess() {
 		if (z % 50 == 0) std::cout << "  전처리 z = " << z << " / " << VOLZ << std::endl;   // [로그]
 	}
 	auto preEnd = std::chrono::high_resolution_clock::now();
-	std::cout << "전처리 (1단계 + 2단계 + 띠 고르기, 장 단위) : "
-		<< std::chrono::duration_cast<std::chrono::milliseconds>(preEnd - preStart).count() << " ms" << std::endl;   // [로그]
+	std::cout << "전처리 (교차점 목록 + 1단계 + 2단계 + 띠 고르기, 장 단위) : "
+		<< std::chrono::duration_cast<std::chrono::milliseconds>(preEnd - preStart).count() << " ms"
+		<< "  (그중 교차점 목록 " << std::chrono::duration_cast<std::chrono::milliseconds>(lineEnd - preStart).count() << " ms)" << std::endl;   // [로그]
+
+	// (v2) 교차점 목록은 전처리에서만 씀 -> 해제 (렌더 상주 메모리에는 없음)
+	double lineMB = ((double)(N_LINES + 1) * sizeof(int) + (double)N_CROSS * sizeof(short)) / (1024 * 1024);
+	printf("  교차점 목록 : 직선 %d 개, 교차점 %d 개, %.1f MB (전처리 중에만)\n", N_LINES, N_CROSS, lineMB);   // [로그]
+	CudaCheck(cudaFree(d_lineStart), "d_lineStart 해제");
+	CudaCheck(cudaFree(d_linePos), "d_linePos 해제");
+	d_lineStart = 0; d_linePos = 0;
 
 	// 띠 번호 표와 띠 배열을 GPU 로
 	CudaCheck(cudaMalloc(&d_idx, nVox * sizeof(int)), "d_idx 할당");
@@ -267,6 +315,7 @@ void Preprocess() {
 	printf("  띠 : %d / %zu 격자점 (%.2f %%)\n", M_BAND, nVox, 100.0 * M_BAND / nVox);
 	printf("  공분산 GPU 메모리 : 기존 A + B = %.1f MB -> 장 버퍼 A, B 각 %.1f MB + 띠 번호 %.1f MB + 띠 배열 %.1f MB = %.1f MB (%.1f %%)\n",
 		2 * denseMB, sliceMB, idxMB, bandMB, nowMB, 100.0 * nowMB / (2 * denseMB));
+	printf("  (v2) 전처리 중 최대 = 위 %.1f MB + 교차점 목록 %.1f MB = %.1f MB\n", nowMB, lineMB, nowMB + lineMB);   // [로그]
 }
 
 // [검증] 두 BMP 파일의 다른 픽셀 수. 파일이 없으면 -1
@@ -368,7 +417,7 @@ int main(int argc, char** argv) {
 	for (int f = 0; f < FILE_COUNT; f++) {
 		MyInit(f);
 
-		//==================== (v1) 전처리 : 장 단위 1단계 -> 2단계 -> 띠 고르기 ====================
+		//==================== (v2) 전처리 : 교차점 목록 -> 장 단위 1단계 -> 2단계 -> 띠 고르기 ====================
 		Preprocess();
 
 		//==================== 렌더 + 저장 ====================
@@ -376,6 +425,11 @@ int main(int argc, char** argv) {
 		char outName[256];
 		snprintf(outName, sizeof(outName), "%d_%s_slice_base.bmp", f + 1, OUT_NAME);
 		SaveBMP(outName);
+
+		//==================== (v2) 검증 : v1 사진과 다른 픽셀 수 (0 이어야 함, -1 = v1 사진 없음) ====================
+		char refName[256];
+		snprintf(refName, sizeof(refName), "%d_%s_slice_base.bmp", f + 1, REF_NAME);
+		printf("  [검증] %s vs %s : 다른 픽셀 %d 개\n", outName, refName, CompareBMP(outName, refName));
 
 		MyFree();
 	}
