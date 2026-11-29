@@ -1,6 +1,6 @@
-﻿// cumian_v2 : GPU 쪽 커널 함수 + main 이 부르는 창구 함수
-// v1 (메모리) : 1·2단계는 z 한 장짜리 버퍼에 쓰고, 렌더는 "띠 번호 표 + 띠 배열" 에서 2차 공분산을 읽음
-// v2 (교차점 재사용) : 교차점(0<->1 간선 중점)을 직선별 목록으로 한 번만 찾아 두고, 1·2단계는 목록만 읽음
+﻿// exp4_cumian : 4장 실험용 GPU 커널 (전처리 커널은 v2 와 같음, 렌더는 방법마다 커널 하나)
+// 기준 : v2_교차점재사용 cumian. K_LineCount / K_LineFill / K_Step1 / K_Step2 는 v2 와 한 글자도 다르지 않음
+// v2 의 K_Render 는 dFindHit + 법선 + dShade 로 나눠 K_RenderCov 가 됨 (계산은 같음)
 #include <cuda_runtime.h>
 #include <math.h>
 
@@ -334,21 +334,23 @@ __global__ void K_Step2(const int* lineStart, const short* linePos, const float*
 	B[5] = Syz * iW - py * pz;
 }
 
-// 실시간 : 광선 전진 -> 이진 바이섹션 교점 -> 8이웃 2차 공분산을 삼선형 가중합 (확신 없음) -> 최소 고유벡터 법선 -> 조명 (스레드 하나 = 픽셀 하나)
-// (v1) 2차 공분산은 띠 번호 표 idx 로 찾아 띠 배열 covP 에서 읽음 (띠 밖 = -1 = 건너뜀)
-__global__ void K_Render(const unsigned char* vol, const unsigned char* bM, const int* idx, const float* covP, unsigned char* img,
-	float3 eye3, float3 u3, float3 v3, float3 w3, float supersampling) {   // (2차_4차) supersampling = 픽셀 하나가 몇 칸인지 (파일별)
-	int id = blockIdx.x * blockDim.x + threadIdx.x;
-	if (id >= WIDTH * HEIGHT) return;
-	int x = id % WIDTH, y = id / WIDTH;
+// ==================== (exp4) 렌더 : 모든 방법이 같은 표면·같은 조명을 쓰고 법선만 다름 ====================
+// 구조 : 방법마다 커널 하나 (커널 안에 방법을 고르는 분기 없음)
+//   K_RenderCov  : 협대역 공분산 보간 -> 고유분해 (제안. v2 의 K_Render 와 같은 계산)
+//   K_RenderNrm  : 협대역 법선 보간 (법선 저장 방식)
+//   K_RenderCD   : 이진 볼륨 중앙차분
+//   K_RenderG    : 가우시안 평활 볼륨 중앙차분
+// 공통 부분은 __device__ 함수 셋 : dFindHit (교점 찾기) / dNormalCDbin (공통 예비 법선) / dShade (조명)
+
+// 광선 시작점·방향으로 교점 찾기 (v2 K_Render 의 광선 전진 + 바이섹션 부분을 그대로 옮김). 교점이 있으면 1
+__device__ int dFindHit(const unsigned char* vol, const unsigned char* bM, int x, int y,
+	float3 eye3, float3 u3, float3 v3, float3 w3, float supersampling, float hit[3]) {
 	float w[3] = { w3.x, w3.y, w3.z };
 
 	float RS[3];
 	RS[0] = eye3.x + u3.x * (x - WIDTH * 0.5f) * supersampling + v3.x * (y - HEIGHT * 0.5f) * supersampling;
 	RS[1] = eye3.y + u3.y * (x - WIDTH * 0.5f) * supersampling + v3.y * (y - HEIGHT * 0.5f) * supersampling;
 	RS[2] = eye3.z + u3.z * (x - WIDTH * 0.5f) * supersampling + v3.z * (y - HEIGHT * 0.5f) * supersampling;
-
-	float col[3] = { 0, 0, 0 };
 
 	float t1, t2;
 	t1 = -RS[0] / w[0]; t2 = ((VOLX - 1) - RS[0]) / w[0];
@@ -385,8 +387,7 @@ __global__ void K_Render(const unsigned char* vol, const unsigned char* bM, cons
 			}
 
 			float phi = dPhi(vol, p[0], p[1], p[2]);
-			// (2차_4차) 샘플이 phi = 0 에 정확히 떨어진 경우도 교점으로 (정면처럼 광선이 격자축과 나란하면 0.5 간격 샘플이 반 칸 위치에 정확히 걸려 곱이 0 이 됨)
-			if (phiBefore * phi < 0.0f || (phi == 0.0f && phiBefore != 0.0f)) {//연속값이라 이런저런 사유로..
+			if (phiBefore * phi < 0.0f || (phi == 0.0f && phiBefore != 0.0f)) {
 				float a[3] = { RS[0] + w[0] * tBefore, RS[1] + w[1] * tBefore, RS[2] + w[2] * tBefore };
 				float b[3] = { p[0], p[1], p[2] };
 				if (phiBefore > 0.0f) {
@@ -397,80 +398,237 @@ __global__ void K_Render(const unsigned char* vol, const unsigned char* bM, cons
 					if (dPhi(vol, m[0], m[1], m[2]) < 0.0f) { a[0] = m[0]; a[1] = m[1]; a[2] = m[2]; }
 					else { b[0] = m[0]; b[1] = m[1]; b[2] = m[2]; }
 				}
-				float hit[3] = { (a[0] + b[0]) * 0.5f, (a[1] + b[1]) * 0.5f, (a[2] + b[2]) * 0.5f };
-
-				int ix = (int)hit[0], iy = (int)hit[1], iz = (int)hit[2];
-				float fx = hit[0] - ix, fy = hit[1] - iy, fz = hit[2] - iz;
-				float S[6] = { 0, 0, 0, 0, 0, 0 };
-				float wsum = 0.0f;
-				for (int dz = 0; dz < 2; dz++)
-					for (int dy = 0; dy < 2; dy++)
-						for (int dx = 0; dx < 2; dx++) {
-							// (v1) 격자점 번호 -> 띠 번호 -> 띠 배열에서 6성분
-							int vi = ((iz + dz) * VOLY + (iy + dy)) * VOLX + (ix + dx);
-							if (idx[vi] < 0) continue;            // 띠 밖 : 건너뜀
-							const float* c = covP + idx[vi] * 6;
-							int nonzero = 0;
-							for (int k = 0; k < 6; k++)
-								if (c[k] != 0.0f) nonzero = 1;
-							if (nonzero == 0) continue;
-
-							float tri = ((dx == 1) ? fx : 1 - fx) * ((dy == 1) ? fy : 1 - fy) * ((dz == 1) ? fz : 1 - fz);
-							float tr = c[0] + c[1] + c[2];
-							if (tr <= 0.0f) continue;
-
-							float g = tri;              // v1-2 : 확신 없음, 삼선형만
-							for (int k = 0; k < 6; k++) S[k] += g * c[k];
-							wsum += g;
-						}
-
-				float N[3];
-				if (wsum > 0.0f) {
-					float lamS[3], ES[3][3];
-					int oS[3];
-					dEigSorted(S, lamS, ES, oS);
-					N[0] = ES[0][oS[2]]; N[1] = ES[1][oS[2]]; N[2] = ES[2][oS[2]];
-				}
-				else {
-					N[0] = (dDensity(vol, hit[0] + 1, hit[1], hit[2]) - dDensity(vol, hit[0] - 1, hit[1], hit[2])) * 0.5f;
-					N[1] = (dDensity(vol, hit[0], hit[1] + 1, hit[2]) - dDensity(vol, hit[0], hit[1] - 1, hit[2])) * 0.5f;
-					N[2] = (dDensity(vol, hit[0], hit[1], hit[2] + 1) - dDensity(vol, hit[0], hit[1], hit[2] - 1)) * 0.5f;
-					float len = sqrtf(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]);
-					if (len > 0.0f) { N[0] /= len; N[1] /= len; N[2] /= len; }
-				}
-
-				float Vw[3] = { -w[0], -w[1], -w[2] };
-				if (N[0] * Vw[0] + N[1] * Vw[1] + N[2] * Vw[2] < 0.0f) { N[0] = -N[0]; N[1] = -N[1]; N[2] = -N[2]; }
-
-				float L[3] = { -w[0], -w[1] + 0.3f, -w[2] };
-				float lenL = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
-				L[0] /= lenL; L[1] /= lenL; L[2] /= lenL;
-				float H[3] = { L[0] + Vw[0], L[1] + Vw[1], L[2] + Vw[2] };
-				float lenH = sqrtf(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]);
-				H[0] /= lenH; H[1] /= lenH; H[2] /= lenH;
-				float NL = fabsf(N[0] * L[0] + N[1] * L[1] + N[2] * L[2]);
-				float NH = fabsf(N[0] * H[0] + N[1] * H[1] + N[2] * H[2]);
-
-				float rgb[3] = { 0.9f, 0.85f, 0.8f };
-				float Ks[3] = { 1.2f, 0.8f, 0.8f };
-				float Ia = 0.25f, Id = 0.5f, Is = 0.9f;
-				float spec = powf(NH, 30.0f);
-				for (int k = 0; k < 3; k++) {
-					float I = Ia * rgb[k] * 0.8f + Id * rgb[k] * NL + Is * Ks[k] * spec;
-					col[k] = fminf(fmaxf(I, 0.0f), 1.0f);
-				}
-				break;
+				hit[0] = (a[0] + b[0]) * 0.5f; hit[1] = (a[1] + b[1]) * 0.5f; hit[2] = (a[2] + b[2]) * 0.5f;
+				return 1;
 			}
 			tBefore = t;
 			phiBefore = phi;
 		}
 	}
+	return 0;
+}
+
+// 이진 볼륨 중앙차분 법선 (v2 K_Render 의 예비 법선과 같음). 중앙차분 방법의 법선이기도 함
+// (exp4 수정) 중앙차분은 교점에서 ±1 칸을 읽는다. 교점이 볼륨 경계 1칸 안이면 볼륨 밖을 읽게 되므로 표본 위치를 볼륨 안으로 자름
+//  자르는 범위 [0, VOL-1-0.001] : dDensity 가 (ix, ix+1) 을 읽으므로 ix+1 <= VOL-1 이 되게
+__device__ float dClampX(float p) { return fminf(fmaxf(p, 0.0f), (float)(VOLX - 1) - 0.001f); }
+__device__ float dClampY(float p) { return fminf(fmaxf(p, 0.0f), (float)(VOLY - 1) - 0.001f); }
+__device__ float dClampZ(float p) { return fminf(fmaxf(p, 0.0f), (float)(VOLZ - 1) - 0.001f); }
+
+__device__ void dNormalCDbin(const unsigned char* vol, const float hit[3], float N[3]) {
+	N[0] = (dDensity(vol, dClampX(hit[0] + 1), hit[1], hit[2]) - dDensity(vol, dClampX(hit[0] - 1), hit[1], hit[2])) * 0.5f;
+	N[1] = (dDensity(vol, hit[0], dClampY(hit[1] + 1), hit[2]) - dDensity(vol, hit[0], dClampY(hit[1] - 1), hit[2])) * 0.5f;
+	N[2] = (dDensity(vol, hit[0], hit[1], dClampZ(hit[2] + 1)) - dDensity(vol, hit[0], hit[1], dClampZ(hit[2] - 1))) * 0.5f;
+	float len = sqrtf(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]);
+	if (len > 0.0f) { N[0] /= len; N[1] /= len; N[2] /= len; }
+}
+
+// 법선 -> 색 (v2 K_Render 의 조명 부분을 그대로 옮김)
+__device__ void dShade(float N[3], float3 w3, float col[3]) {
+	float w[3] = { w3.x, w3.y, w3.z };
+	float Vw[3] = { -w[0], -w[1], -w[2] };
+	if (N[0] * Vw[0] + N[1] * Vw[1] + N[2] * Vw[2] < 0.0f) { N[0] = -N[0]; N[1] = -N[1]; N[2] = -N[2]; }
+
+	float L[3] = { -w[0], -w[1] + 0.3f, -w[2] };
+	float lenL = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+	L[0] /= lenL; L[1] /= lenL; L[2] /= lenL;
+	float H[3] = { L[0] + Vw[0], L[1] + Vw[1], L[2] + Vw[2] };
+	float lenH = sqrtf(H[0] * H[0] + H[1] * H[1] + H[2] * H[2]);
+	H[0] /= lenH; H[1] /= lenH; H[2] /= lenH;
+	float NL = fabsf(N[0] * L[0] + N[1] * L[1] + N[2] * L[2]);
+	float NH = fabsf(N[0] * H[0] + N[1] * H[1] + N[2] * H[2]);
+
+	float rgb[3] = { 0.9f, 0.85f, 0.8f };
+	float Ks[3] = { 1.2f, 0.8f, 0.8f };
+	float Ia = 0.25f, Id = 0.5f, Is = 0.9f;
+	float spec = powf(NH, 30.0f);
+	for (int k = 0; k < 3; k++) {
+		float I = Ia * rgb[k] * 0.8f + Id * rgb[k] * NL + Is * Ks[k] * spec;
+		col[k] = fminf(fmaxf(I, 0.0f), 1.0f);
+	}
+}
+
+__device__ void dWrite(unsigned char* img, int id, const float col[3]) {
 	img[id * 3 + 0] = (unsigned char)(int)(col[0] * 255);
 	img[id * 3 + 1] = (unsigned char)(int)(col[1] * 255);
 	img[id * 3 + 2] = (unsigned char)(int)(col[2] * 255);
 }
 
-// (2차_4차) 볼륨 크기를 GPU 상수로 복사 (데이터마다 한 번)
+// 제안 : 8이웃 협대역 공분산을 삼선형 가중합 -> 최소 고유값의 고유벡터 (v2 K_Render 와 같은 계산)
+__global__ void K_RenderCov(const unsigned char* vol, const unsigned char* bM, const int* idx, const float* covP, unsigned char* img,
+	float3 eye3, float3 u3, float3 v3, float3 w3, float supersampling) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= WIDTH * HEIGHT) return;
+	int x = id % WIDTH, y = id / WIDTH;
+	float col[3] = { 0, 0, 0 };
+	float hit[3];
+	if (dFindHit(vol, bM, x, y, eye3, u3, v3, w3, supersampling, hit)) {
+		int ix = (int)hit[0], iy = (int)hit[1], iz = (int)hit[2];
+		float fx = hit[0] - ix, fy = hit[1] - iy, fz = hit[2] - iz;
+		float S[6] = { 0, 0, 0, 0, 0, 0 };
+		float wsum = 0.0f;
+		for (int dz = 0; dz < 2; dz++)
+			for (int dy = 0; dy < 2; dy++)
+				for (int dx = 0; dx < 2; dx++) {
+					int vi = ((iz + dz) * VOLY + (iy + dy)) * VOLX + (ix + dx);
+					if (idx[vi] < 0) continue;
+					const float* c = covP + idx[vi] * 6;
+					int nonzero = 0;
+					for (int k = 0; k < 6; k++)
+						if (c[k] != 0.0f) nonzero = 1;
+					if (nonzero == 0) continue;
+					float tri = ((dx == 1) ? fx : 1 - fx) * ((dy == 1) ? fy : 1 - fy) * ((dz == 1) ? fz : 1 - fz);
+					float tr = c[0] + c[1] + c[2];
+					if (tr <= 0.0f) continue;
+					for (int k = 0; k < 6; k++) S[k] += tri * c[k];
+					wsum += tri;
+				}
+		float N[3];
+		if (wsum > 0.0f) {
+			float lamS[3], ES[3][3];
+			int oS[3];
+			dEigSorted(S, lamS, ES, oS);
+			N[0] = ES[0][oS[2]]; N[1] = ES[1][oS[2]]; N[2] = ES[2][oS[2]];
+		}
+		else dNormalCDbin(vol, hit, N);
+		dShade(N, w3, col);
+	}
+	dWrite(img, id, col);
+}
+
+// 법선 저장 방식 : 8이웃 협대역 법선을 각각 시선 쪽으로 부호를 맞춘 뒤 삼선형 가중합 -> 정규화 (식 (3))
+__global__ void K_RenderNrm(const unsigned char* vol, const unsigned char* bM, const int* idx, const float* nrmP, unsigned char* img,
+	float3 eye3, float3 u3, float3 v3, float3 w3, float supersampling) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= WIDTH * HEIGHT) return;
+	int x = id % WIDTH, y = id / WIDTH;
+	float col[3] = { 0, 0, 0 };
+	float hit[3];
+	if (dFindHit(vol, bM, x, y, eye3, u3, v3, w3, supersampling, hit)) {
+		float Vw[3] = { -w3.x, -w3.y, -w3.z };
+		int ix = (int)hit[0], iy = (int)hit[1], iz = (int)hit[2];
+		float fx = hit[0] - ix, fy = hit[1] - iy, fz = hit[2] - iz;
+		float Ns[3] = { 0, 0, 0 };
+		float wsum = 0.0f;
+		for (int dz = 0; dz < 2; dz++)
+			for (int dy = 0; dy < 2; dy++)
+				for (int dx = 0; dx < 2; dx++) {
+					int vi = ((iz + dz) * VOLY + (iy + dy)) * VOLX + (ix + dx);
+					if (idx[vi] < 0) continue;
+					const float* n = nrmP + idx[vi] * 3;
+					if (n[0] == 0.0f && n[1] == 0.0f && n[2] == 0.0f) continue;   // 공분산이 0 이었던 격자점 (공분산 쪽과 같은 건너뜀)
+					float tri = ((dx == 1) ? fx : 1 - fx) * ((dy == 1) ? fy : 1 - fy) * ((dz == 1) ? fz : 1 - fz);
+					float s = (n[0] * Vw[0] + n[1] * Vw[1] + n[2] * Vw[2] < 0.0f) ? -1.0f : 1.0f;   // 부호 s_k : 시선 쪽으로
+					Ns[0] += tri * s * n[0]; Ns[1] += tri * s * n[1]; Ns[2] += tri * s * n[2];
+					wsum += tri;
+				}
+		float N[3];
+		float len = sqrtf(Ns[0] * Ns[0] + Ns[1] * Ns[1] + Ns[2] * Ns[2]);
+		if (wsum > 0.0f && len > 0.0f) { N[0] = Ns[0] / len; N[1] = Ns[1] / len; N[2] = Ns[2] / len; }
+		else dNormalCDbin(vol, hit, N);
+		dShade(N, w3, col);
+	}
+	dWrite(img, id, col);
+}
+
+// 중앙차분 : 이진 볼륨에서 바로 (전처리 없음)
+__global__ void K_RenderCD(const unsigned char* vol, const unsigned char* bM, unsigned char* img,
+	float3 eye3, float3 u3, float3 v3, float3 w3, float supersampling) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= WIDTH * HEIGHT) return;
+	int x = id % WIDTH, y = id / WIDTH;
+	float col[3] = { 0, 0, 0 };
+	float hit[3];
+	if (dFindHit(vol, bM, x, y, eye3, u3, v3, w3, supersampling, hit)) {
+		float N[3];
+		dNormalCDbin(vol, hit, N);
+		dShade(N, w3, col);
+	}
+	dWrite(img, id, col);
+}
+
+// 평활 볼륨(float)의 삼선형 보간
+__device__ float dDensityF(const float* g, float px, float py, float pz) {
+	int ix = (int)px, iy = (int)py, iz = (int)pz;
+	float wx = px - ix, wy = py - iy, wz = pz - iz;
+	int i000 = (iz * VOLY + iy) * VOLX + ix;
+	int DX = 1, DY = VOLX, DZ = VOLX * VOLY;
+	return g[i000] * (1 - wx) * (1 - wy) * (1 - wz)
+		+ g[i000 + DX] * (wx) * (1 - wy) * (1 - wz)
+		+ g[i000 + DY] * (1 - wx) * (wy) * (1 - wz)
+		+ g[i000 + DX + DY] * (wx) * (wy) * (1 - wz)
+		+ g[i000 + DZ] * (1 - wx) * (1 - wy) * (wz)
+		+g[i000 + DZ + DX] * (wx) * (1 - wy) * (wz)
+		+g[i000 + DZ + DY] * (1 - wx) * (wy) * (wz)
+		+g[i000 + DZ + DX + DY] * (wx) * (wy) * (wz);
+}
+
+// 가우시안 : 평활 볼륨에서 중앙차분 (표면 위치는 이진 볼륨 그대로)
+__global__ void K_RenderG(const unsigned char* vol, const unsigned char* bM, const float* g, unsigned char* img,
+	float3 eye3, float3 u3, float3 v3, float3 w3, float supersampling) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= WIDTH * HEIGHT) return;
+	int x = id % WIDTH, y = id / WIDTH;
+	float col[3] = { 0, 0, 0 };
+	float hit[3];
+	if (dFindHit(vol, bM, x, y, eye3, u3, v3, w3, supersampling, hit)) {
+		float N[3];
+		N[0] = (dDensityF(g, dClampX(hit[0] + 1), hit[1], hit[2]) - dDensityF(g, dClampX(hit[0] - 1), hit[1], hit[2])) * 0.5f;
+		N[1] = (dDensityF(g, hit[0], dClampY(hit[1] + 1), hit[2]) - dDensityF(g, hit[0], dClampY(hit[1] - 1), hit[2])) * 0.5f;
+		N[2] = (dDensityF(g, hit[0], hit[1], dClampZ(hit[2] + 1)) - dDensityF(g, hit[0], hit[1], dClampZ(hit[2] - 1))) * 0.5f;
+		float len = sqrtf(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]);
+		if (len > 0.0f) { N[0] /= len; N[1] /= len; N[2] /= len; }
+		dShade(N, w3, col);
+	}
+	dWrite(img, id, col);
+}
+
+// ==================== (exp4) 전처리 보조 커널 ====================
+// 협대역 공분산 -> 법선 (최소 고유값의 고유벡터). 공분산이 전부 0 이면 법선도 0 (렌더에서 건너뜀)
+__global__ void K_CovToNrm(const float* covP, float* nrmP, int nBand) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= nBand) return;
+	const float* c = covP + id * 6;
+	float* n = nrmP + id * 3;
+	int nonzero = 0;
+	for (int k = 0; k < 6; k++)
+		if (c[k] != 0.0f) nonzero = 1;
+	if (nonzero == 0) { n[0] = 0; n[1] = 0; n[2] = 0; return; }
+	float lam[3], E[3][3];
+	int o[3];
+	dEigSorted(c, lam, E, o);
+	n[0] = E[0][o[2]]; n[1] = E[1][o[2]]; n[2] = E[2][o[2]];
+}
+
+// 이진 볼륨 -> float
+__global__ void K_ToFloat(const unsigned char* vol, float* g, size_t n) {
+	size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= n) return;
+	g[id] = (float)vol[id];
+}
+
+// 한 축 가우시안 평활 (반경 R, 폭 sigma, 가중치 합으로 나눔, 볼륨 밖은 가장자리 값)
+__global__ void K_Blur1D(const float* src, float* dst, int axis, int R, float sigma) {
+	size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= (size_t)VOLX * VOLY * VOLZ) return;
+	int x = (int)(id % VOLX), y = (int)((id / VOLX) % VOLY), z = (int)(id / ((size_t)VOLX * VOLY));
+	int q[3] = { x, y, z };
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	float inv2s2 = 1.0f / (2.0f * sigma * sigma);
+	float sum = 0.0f, wsum = 0.0f;
+	for (int k = -R; k <= R; k++) {
+		int p[3] = { q[0], q[1], q[2] };
+		p[axis] += k;
+		if (p[axis] < 0) p[axis] = 0;
+		if (p[axis] > DIM[axis] - 1) p[axis] = DIM[axis] - 1;
+		float wk = expf(-(float)(k * k) * inv2s2);
+		sum += wk * src[((size_t)p[2] * VOLY + p[1]) * VOLX + p[0]];
+		wsum += wk;
+	}
+	dst[id] = sum / wsum;
+}
+
+// ==================== 창구 함수 ====================
 void GpuSetDim(int volx, int voly, int volz, int byCount, int bxCount) {
 	cudaMemcpyToSymbol(VOLX, &volx, sizeof(int));
 	cudaMemcpyToSymbol(VOLY, &voly, sizeof(int));
@@ -479,35 +637,46 @@ void GpuSetDim(int volx, int voly, int volz, int byCount, int bxCount) {
 	cudaMemcpyToSymbol(BX_COUNT, &bxCount, sizeof(int));
 	hVOLX = volx; hVOLY = voly;
 }
-
-// (v2) 목록 만들기 1 실행 (직선 전체)
 void GpuLineCount(const unsigned char* d_vol, int* d_lineCount, int nLines) {
 	K_LineCount << <(nLines + 255) / 256, 256 >> > (d_vol, d_lineCount, nLines);
 }
-
-// (v2) 목록 만들기 2 실행 (직선 전체)
 void GpuLineFill(const unsigned char* d_vol, const int* d_lineStart, short* d_linePos, int nLines) {
 	K_LineFill << <(nLines + 255) / 256, 256 >> > (d_vol, d_lineStart, d_linePos, nLines);
 }
-
-// 1단계 실행 (z 한 장)
 void GpuStep1(const int* d_lineStart, const short* d_linePos, float* d_Aslice, int z, int R, float sigma) {
 	int n = hVOLX * hVOLY;
 	K_Step1 << <(n + 255) / 256, 256 >> > (d_lineStart, d_linePos, d_Aslice, z, R, sigma);
 }
-
-// 2단계 실행 (z 한 장, 1회)
 void GpuStep2(const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
 	float sn, float st, float sr, float rhoLo, float rhoHi) {
 	int n = hVOLX * hVOLY;
 	K_Step2 << <(n + 255) / 256, 256 >> > (d_lineStart, d_linePos, d_Aslice, d_Bslice, z, sn, st, sr, rhoLo, rhoHi);
 }
+void GpuCovToNrm(const float* d_cov, float* d_nrm, int nBand) {
+	K_CovToNrm << <(nBand + 255) / 256, 256 >> > (d_cov, d_nrm, nBand);
+}
+void GpuToFloat(const unsigned char* d_vol, float* d_g, size_t n) {
+	K_ToFloat << <(unsigned)((n + 255) / 256), 256 >> > (d_vol, d_g, n);
+}
+void GpuBlur1D(const float* d_src, float* d_dst, int axis, int R, float sigma, size_t n) {
+	K_Blur1D << <(unsigned)((n + 255) / 256), 256 >> > (d_src, d_dst, axis, R, sigma);
+}
 
-// 렌더 실행 (화면 전체)
-void GpuRender(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_P, unsigned char* d_img,
-	const float eye[3], const float u[3], const float v[3], const float w[3], float pixel) {
-	int n = WIDTH * HEIGHT;
-	K_Render << <(n + 255) / 256, 256 >> > (d_vol, d_bM, d_idx, d_P, d_img,
-		make_float3(eye[0], eye[1], eye[2]), make_float3(u[0], u[1], u[2]),
-		make_float3(v[0], v[1], v[2]), make_float3(w[0], w[1], w[2]), pixel);
+// 렌더 창구 : 방법마다 하나
+static float3 F3(const float a[3]) { return make_float3(a[0], a[1], a[2]); }
+void GpuRenderCov(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_cov, unsigned char* d_img,
+	const float* e, const float* u, const float* v, const float* w, float pix) {
+	K_RenderCov << <(WIDTH * HEIGHT + 255) / 256, 256 >> > (d_vol, d_bM, d_idx, d_cov, d_img, F3(e), F3(u), F3(v), F3(w), pix);
+} 
+void GpuRenderNrm(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_nrm, unsigned char* d_img,
+	const float* e, const float* u, const float* v, const float* w, float pix) {
+	K_RenderNrm << <(WIDTH * HEIGHT + 255) / 256, 256 >> > (d_vol, d_bM, d_idx, d_nrm, d_img, F3(e), F3(u), F3(v), F3(w), pix);
+}
+void GpuRenderCD(const unsigned char* d_vol, const unsigned char* d_bM, unsigned char* d_img,
+	const float* e, const float* u, const float* v, const float* w, float pix) {
+	K_RenderCD << <(WIDTH * HEIGHT + 255) / 256, 256 >> > (d_vol, d_bM, d_img, F3(e), F3(u), F3(v), F3(w), pix);
+}
+void GpuRenderG(const unsigned char* d_vol, const unsigned char* d_bM, const float* d_g, unsigned char* d_img,
+	const float* e, const float* u, const float* v, const float* w, float pix) {
+	K_RenderG << <(WIDTH * HEIGHT + 255) / 256, 256 >> > (d_vol, d_bM, d_g, d_img, F3(e), F3(u), F3(v), F3(w), pix);
 }

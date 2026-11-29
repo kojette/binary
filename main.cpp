@@ -1,4 +1,12 @@
-﻿// main_v2 : 데이터 3개를 차례로 읽어 이진화 -> 교차점 목록 -> 전처리(장 단위) -> 렌더 -> 저장 -> v1 사진과 비교
+﻿// main_v3_매개변수비교 : main_v2 와 같은 전처리·렌더를 매개변수 묶음마다 반복 (한 번에 하나만 바꿈)
+//  바뀐 것 (v2 대비)
+//   - 커널 매개변수 const -> 전역 변수 (묶음마다 바꿔 넣기 위함). 기본값은 v2 와 같음
+//   - FreeBand() 추가 : 묶음마다 띠 번호 표·띠 배열을 해제하고 다시 만듦
+//   - main : 데이터마다 [기준 + 변경 묶음] 을 차례로 돌려 {데이터}_P_{이름}.bmp 저장, 기준 대비 바뀐 화소 비율과 전처리 시간을 표로 출력
+//   - CompareBright() 추가 : 논문과 같은 기준 (RGB 평균 밝기 차 > 8, 기준 영상에서 배경(검정)이 아닌 화소 대비)
+//  RHO_LO / RHO_HI (0.25 ~ 0.40) 는 모든 묶음에서 고정
+// (아래는 v2 머리 주석)
+// main_v2 : 데이터 3개를 차례로 읽어 이진화 -> 교차점 목록 -> 전처리(장 단위) -> 렌더 -> 저장 -> v1 사진과 비교
 // v1 (메모리) : 1·2단계를 z 한 장씩 돌리고, 2차 공분산은 띠 안 격자점만 저장 (띠 번호 표 + 띠 배열)
 // v2 (교차점 재사용) : 교차점을 직선별 목록으로 한 번만 찾아 두고 1·2단계는 목록만 읽음. 결과는 v1 과 같아야 함
 #include <GL/glut.h>
@@ -11,6 +19,8 @@
 
 #include <vector>
 #include <algorithm>
+#include <string>
+#include <cmath>
 // 시간 측정등 고성능 함수
 #include <chrono>
 #include <cuda_runtime.h>   // cudaMalloc 등 (커널은 cumian.cu)
@@ -60,13 +70,13 @@ using namespace std;
 
 
 // 1단계 : 등방 PCA
-const int   R_KER = 3;                  // 정육면체 창 반경
-const float SIGMA = R_KER / 3.0f;       // 가우시안 폭 (3 sigma = R)
+int   R_KER = 3;                        // 정육면체 창 반경 (v3: 묶음마다 바뀜)
+float SIGMA = R_KER / 3.0f;             // 가우시안 폭 (3 sigma = R)
 // 2단계 : 타원체 PCA (1회)
-const float SIGMA_N = 0.6f;             // 법선 방향 폭
-const float SIGMA_T = 4.0f;             // 표면 방향 폭
+float SIGMA_N = 0.6f;                   // 법선 방향 폭
+float SIGMA_T = 4.0f;                   // 표면 방향 폭
 // (base) 1차 법선을 못 믿는 곳은 구 커널 쪽으로 섞기 : 섞는 비율 = smoothstep(RHO_LO, RHO_HI, 1차 λ3/λ2)
-const float SIGMA_R = 3.0f;             // 구 커널 폭 (3시그마 반경 9)
+float SIGMA_R = 3.0f;                   // 구 커널 폭 (3시그마 반경 9)
 const float RHO_LO = 0.25f;             // 1차 λ3/λ2 가 이 이하면 눕힌 타원체 그대로
 const float RHO_HI = 0.40f;             // 이 이상이면 구 커널
 
@@ -318,6 +328,34 @@ void Preprocess() {
 	printf("  (v2) 전처리 중 최대 = 위 %.1f MB + 교차점 목록 %.1f MB = %.1f MB\n", nowMB, lineMB, nowMB + lineMB);   // [로그]
 }
 
+// (v3) 묶음마다 띠 번호 표·띠 배열 해제 (다음 묶음의 Preprocess 가 다시 할당)
+void FreeBand() {
+	CudaCheck(cudaFree(d_idx), "d_idx 해제");
+	CudaCheck(cudaFree(d_P), "d_P 해제");
+	d_idx = 0; d_P = 0;
+}
+
+// (v3) 바뀐 화소 비율 (%) : 기준 영상 base 에서 배경(검정 0,0,0)이 아닌 화소 중,
+//  RGB 평균 밝기 차가 8 을 넘는 화소의 비율. 파일이 없으면 -1
+double CompareBright(const char* base, const char* other) {
+	std::ifstream a(base, std::ios::in | std::ios::binary);
+	std::ifstream b(other, std::ios::in | std::ios::binary);
+	if (!a.is_open() || !b.is_open()) return -1.0;
+	std::vector<unsigned char> pa(54 + WIDTH * HEIGHT * 3), pb(54 + WIDTH * HEIGHT * 3);
+	a.read((char*)pa.data(), pa.size());
+	b.read((char*)pb.data(), pb.size());
+	long surf = 0, changed = 0;
+	for (int i = 0; i < WIDTH * HEIGHT; i++) {
+		int o = 54 + i * 3;
+		if (pa[o] == 0 && pa[o + 1] == 0 && pa[o + 2] == 0) continue;   // 기준 영상의 배경
+		surf++;
+		double ma = (pa[o] + pa[o + 1] + pa[o + 2]) / 3.0;
+		double mb = (pb[o] + pb[o + 1] + pb[o + 2]) / 3.0;
+		if (fabs(ma - mb) > 8.0) changed++;
+	}
+	return surf > 0 ? 100.0 * changed / surf : 0.0;
+}
+
 // [검증] 두 BMP 파일의 다른 픽셀 수. 파일이 없으면 -1
 //  SaveBMP 는 1024 x 1024, 24비트, 줄 끝 패딩 0 -> 헤더 54바이트 뒤가 픽셀 3바이트씩
 int CompareBMP(const char* fileA, const char* fileB) {
@@ -414,25 +452,65 @@ int main(int argc, char** argv) {
 	printf("파라미터 : R = %d, sigma = %.2f, sn = %.2f, st = %.2f, sr = %.2f, rho %.2f ~ %.2f\n",   // [로그]
 		R_KER, SIGMA, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI);
 
+	//==================== (v3) 매개변수 묶음 : 기준 + 한 번에 하나만 바꾼 것 ====================
+	struct Param { const char* name; int r; float sn, st, sr; };
+	const Param PARAMS[] = {
+		{ "base",   3, 0.6f, 4.0f, 3.0f },   // 기준 (논문 값)
+		{ "R4",     4, 0.6f, 4.0f, 3.0f },   // sigma1 = 1.33
+		{ "R5",     5, 0.6f, 4.0f, 3.0f },   // sigma1 = 1.67
+		{ "sn0.5",  3, 0.5f, 4.0f, 3.0f },
+		{ "sn0.8",  3, 0.8f, 4.0f, 3.0f },
+		{ "sn1.0",  3, 1.0f, 4.0f, 3.0f },
+		{ "st2",    3, 0.6f, 2.0f, 3.0f },
+		{ "st3",    3, 0.6f, 3.0f, 3.0f },
+		{ "st6",    3, 0.6f, 6.0f, 3.0f },
+		{ "st8",    3, 0.6f, 8.0f, 3.0f },
+		{ "sr2",    3, 0.6f, 4.0f, 2.0f },
+		{ "sr4",    3, 0.6f, 4.0f, 4.0f },
+	};
+	const int N_PARAM = sizeof(PARAMS) / sizeof(PARAMS[0]);
+	std::vector<std::string> summary;   // 마지막에 한꺼번에 출력할 표
+
 	for (int f = 0; f < FILE_COUNT; f++) {
 		MyInit(f);
+		char baseName[256];
+		snprintf(baseName, sizeof(baseName), "%d_P_base.bmp", f + 1);
 
-		//==================== (v2) 전처리 : 교차점 목록 -> 장 단위 1단계 -> 2단계 -> 띠 고르기 ====================
-		Preprocess();
+		for (int p = 0; p < N_PARAM; p++) {
+			R_KER = PARAMS[p].r;  SIGMA = R_KER / 3.0f;
+			SIGMA_N = PARAMS[p].sn;  SIGMA_T = PARAMS[p].st;  SIGMA_R = PARAMS[p].sr;
+			printf("\n----- 데이터 %d / 묶음 %s : R = %d, sigma = %.2f, sn = %.2f, st = %.2f, sr = %.2f -----\n",   // [로그]
+				f + 1, PARAMS[p].name, R_KER, SIGMA, SIGMA_N, SIGMA_T, SIGMA_R);
 
-		//==================== 렌더 + 저장 ====================
-		Render();
-		char outName[256];
-		snprintf(outName, sizeof(outName), "%d_%s_slice_base.bmp", f + 1, OUT_NAME);
-		SaveBMP(outName);
+			auto t0 = std::chrono::high_resolution_clock::now();
+			Preprocess();
+			auto t1 = std::chrono::high_resolution_clock::now();
+			long preMs = (long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
 
-		//==================== (v2) 검증 : v1 사진과 다른 픽셀 수 (0 이어야 함, -1 = v1 사진 없음) ====================
-		char refName[256];
-		snprintf(refName, sizeof(refName), "%d_%s_slice_base.bmp", f + 1, REF_NAME);
-		printf("  [검증] %s vs %s : 다른 픽셀 %d 개\n", outName, refName, CompareBMP(outName, refName));
+			Render();
+			char outName[256];
+			snprintf(outName, sizeof(outName), "%d_P_%s.bmp", f + 1, PARAMS[p].name);
+			SaveBMP(outName);
 
+			double ch = (p == 0) ? 0.0 : CompareBright(baseName, outName);
+			char line[256];
+			snprintf(line, sizeof(line), "%d\t%s\t%d\t%.2f\t%.2f\t%.2f\t%d\t%ld\t%.2f",
+				f + 1, PARAMS[p].name, R_KER, SIGMA_N, SIGMA_T, SIGMA_R, M_BAND, preMs, ch);
+			summary.push_back(line);
+
+			FreeBand();
+		}
+		// MyFree 가 d_idx, d_P 를 한 번 더 해제하지 않도록 0 인 상태 (cudaFree(0) 은 아무 일 없음)
 		MyFree();
 	}
+
+	printf("\n==================== 요약 (바뀐 화소 = 기준 대비 %%, 밝기 차 > 8) ====================\n");
+	printf("데이터\t묶음\tR\tsn\tst\tsr\t띠격자점\t전처리ms\t바뀐화소%%\n");
+	for (size_t i = 0; i < summary.size(); i++) printf("%s\n", summary[i].c_str());
+	std::ofstream sf("P_요약.txt");
+	sf << "데이터\t묶음\tR\tsn\tst\tsr\t띠격자점\t전처리ms\t바뀐화소%\n";
+	for (size_t i = 0; i < summary.size(); i++) sf << summary[i] << "\n";
+	sf.close();
 
 	glutDisplayFunc(MyDisplay);
 	glutMainLoop();   // 창에는 마지막 데이터 사진 
