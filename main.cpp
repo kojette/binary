@@ -1,4 +1,16 @@
-﻿// main_국제_v1_반복병합 : 데이터 3개마다 이진화 -> 교차점 목록 -> 전처리(장 단위, 2단계 반복) -> 공분산 렌더 1장 + 가우시안 평활 렌더 R 3개
+﻿// main_국제_v2_진단평가세부 : 국제_v1 + (0-2) 폴백 화소 표시 + (0-1) 원본 CT 기준 정량 평가 + (1-4) 세부 모드 + (1-5) Whitaker 비교
+// 짝 : cumian_국제_v2_진단평가세부.cpp (.cu 로 바꿔서 빌드)
+// 바뀐 것 (main_국제_v1 대비)
+//   - 설정 상수 : MARK_FALLBACK / DETAIL_* / EVAL_REF, REF_* (아래 "국제v2 설정" 묶음)
+//   - FileRead : EVAL_REF = 1 이면 이진화 전 원본 값을 refHost 에 float 로 같이 보관
+//   - Preprocess(설정) : 세부 모드 설정이면 (사전 패스) 장마다 1단계 -> 교차점마다 1차 법선 -> (본 패스) GpuStep2Detail
+//   - 데이터마다 RUN_PRESETS 의 설정을 차례로 : 설정마다 전처리 -> {데이터}_intl2_cov_{설정}.bmp + _cov_{설정}_fallback.bmp (폴백 화소 빨강) -> 평가
+//   - 비교 방법 : 가우시안 R3/R4/R5 + (1-5) Whitaker 제약 평활 20/50/100 회 -> 렌더·평가
+//   - 평가 : 원본 CT 를 가우시안 (반경 REF_R, sigma REF_SIGMA) 으로 평활 -> 화소마다 기준 법선과의 각
+//            방법마다 {데이터}_intl2_err_{방법}.bmp (각도 지도) + eval_intl2.csv 한 줄 (데이터, 방법, 화소 수, 평균, 95%)
+//            각도 지도 색 : 0° 파랑 -> 5° 하늘 -> 10° 초록 -> 15° 노랑 -> 20° 이상 빨강, 배경 검정
+// (아래는 main_국제_v1 머리 주석)
+// main_국제_v1_반복병합 : 데이터 3개마다 이진화 -> 교차점 목록 -> 전처리(장 단위, 2단계 반복) -> 공분산 렌더 1장 + 가우시안 평활 렌더 R 3개
 // 출처 : binary 레포 base 브랜치 48c7389 의 main_v2 (base 끝 9cf93e5 의 main_v3 는 GpuRender 를 부르는데 exp4 cumian 에 없어서 v2 를 뼈대로 씀)
 // 짝 : cumian_국제_v1_반복병합.cpp (.cu 로 바꿔서 빌드)
 // 바뀐 것 (main_v2 대비)
@@ -10,6 +22,7 @@
 // main_v2 : 데이터 3개를 차례로 읽어 이진화 -> 교차점 목록 -> 전처리(장 단위) -> 렌더 -> 저장 -> v1 사진과 비교
 // v1 (메모리) : 1·2단계를 z 한 장씩 돌리고, 2차 공분산은 띠 안 격자점만 저장 (띠 번호 표 + 띠 배열)
 // v2 (교차점 재사용) : 교차점을 직선별 목록으로 한 번만 찾아 두고 1·2단계는 목록만 읽음. 결과는 v1 과 같아야 함
+#define _CRT_SECURE_NO_WARNINGS 
 #include <GL/glut.h>
 #include <iostream>
 #include <fstream>
@@ -22,6 +35,7 @@
 #include <algorithm>
 // 시간 측정등 고성능 함수
 #include <chrono>
+#include <math.h>   // (국제v2) sinf
 #include <cuda_runtime.h>   // cudaMalloc 등 (커널은 cumian.cu)
 
 #define WINDOW_WIDTH 1024
@@ -41,9 +55,9 @@ const int   FILE_Z[FILE_COUNT] = { 225, 300, 552 };      // 파일 크기 ÷ (51
 //  1 bighead : 8비트라 HU 아님 -> 원래 값 120 그대로 (연조직 봉우리 88 과 뼈 봉우리 165 사이)
 //  2 abdomen : 파일값 = HU + 1024,  3 HEAD_01 : 파일값 = HU  (분석 로그 [B][E] 로 추정)
 //  뼈 문턱 250 HU (250 / 300 / 350 비교 후 고정. 2·3 은 히스토그램에 뼈 봉우리가 없어 골짜기를 못 찾음)
-const int   FILE_ISO_HU[FILE_COUNT] = { 120, 190, 250 };
+const int   FILE_ISO_HU[FILE_COUNT] = { 120, 250, 250 };
 const int   FILE_HU_OFS[FILE_COUNT] = { 0, 1024, 0 };
-const char* OUT_NAME = "intl1";    // 저장 이름 : 데이터번호_v2_slice_base.bmp
+const char* OUT_NAME = "intl2";    // 저장 이름 : 데이터번호_v2_slice_base.bmp
 // (국제v1) REF_NAME 제거 : v1 사진 비교 안 함
 // 시점 (파일별) : eye = at(볼륨 중심) + EYE_OFS, 화면 위쪽 = UP, 픽셀 하나 = PIXEL 칸
 //  1 bighead : 기존 시점 그대로 (비교용)
@@ -79,12 +93,39 @@ const float SIGMA_R = 3.0f;             // 구 커널 폭 (3시그마 반경 9)
 const float RHO_LO = 0.25f;             // 1차 λ3/λ2 가 이 이하면 눕힌 타원체 그대로
 const float RHO_HI = 0.40f;             // 이 이상이면 구 커널
 // (국제v1) 2단계 반복 : 매 회차 직전 결과로 n0·rho·혼합을 다시 정함
-const int   ITER_MAX = 1;               // 최대 회차 [사용자 기억 : 3회쯤에서 이득이 없어짐]. 1 이면 국내 논문과 같아야 함
+const int   ITER_MAX = 3;               // 최대 회차 [사용자 기억 : 3회쯤에서 이득이 없어짐]. 1 이면 국내 논문과 같아야 함
 const float EPS_DEG = 0.0f;             // [미정 : 사용자 결정 필요] 변화각이 이보다 작으면 그 격자점은 멈춤. 0 = 조기 종료 없음 (회차별 로그를 보고 정할 것)
 const int   ITER_CAP = 16;              // 로그 버퍼 크기 (ITER_MAX <= ITER_CAP)
 // (국제v1) 비교 : 가우시안 평활 후 중앙차분 (반경 R, sigma = R/3)
 const int   GAUSS_R[] = { 3, 4, 5 };    // [Claude 임시 : 논문 4.6절 범위 R = 2~5 안에서 3개] 바꿔도 됨
 const int   GAUSS_COUNT = sizeof(GAUSS_R) / sizeof(GAUSS_R[0]);
+
+// ==================== 국제v2 설정 ====================
+// (0-2) 폴백 화소 표시 : 1 이면 _cov_fallback.bmp 를 추가로 저장하고 폴백 화소 수를 출력
+const int   MARK_FALLBACK = 1;
+// (1-4) 세부 모드 설정표 : 0 = 세부 끔 (국제_v1 과 같은 반복 3회), 1~3 = 세부 모드
+//   [사용자 결정] 셋 다 비교하되, 이전 값 (3번) 을 기준으로 먼저 확인 -> 기본 RUN_PRESETS = { 0, 3 }
+//   1 = ① 균형형  τ 20°, 문턱 2~6°, 폴백 0.4~0.7  (합성 : 모든 형상 손해 ≤ 0.19°, 요철 λ16 13.1 -> 7.8°, 원기둥 r2 95% 14.8°)
+//   2 = ② 요철 우선 τ 10°, 문턱 2~6°, 폴백 0.4~0.7  (합성 : 요철 λ16 7.5°, 원기둥 r2 95% 22°)
+//   3 = ③ 이전 값  τ 10°, 문턱 3~8°, 폴백 0.3~0.6  (합성 : 요철 λ16 6.6°, 원기둥 r2 95% 81°)
+struct DetailPreset { const char* name; int detail; float tauDeg; int bilIter; float fbLo, fbHi, gLo, gHi; };
+const DetailPreset PRESET[4] = {
+	{ "it3", 0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f },
+	{ "d1",  1, 20.0f, 1, 0.4f, 0.7f, 2.0f, 6.0f },
+	{ "d2",  1, 10.0f, 1, 0.4f, 0.7f, 2.0f, 6.0f },
+	{ "d3",  1, 10.0f, 1, 0.3f, 0.6f, 3.0f, 8.0f },
+};
+const int RUN_PRESETS[] = { 0, 3 };     // 셋 다 보려면 { 0, 3, 1, 2 }
+const int RUN_COUNT = sizeof(RUN_PRESETS) / sizeof(RUN_PRESETS[0]);
+// (1-5) Whitaker 제약 평활 : 평균 곡률 흐름 [사용자 결정], 반복 횟수 여러 값 비교 [사용자 결정]
+const int   WHIT_ITERS[] = { 20, 50, 100 };   // 누적으로 돌며 각 횟수에서 렌더·평가
+const int   WHIT_COUNT = sizeof(WHIT_ITERS) / sizeof(WHIT_ITERS[0]);
+const float WHIT_DT = 0.0625f;                 // [Claude 임시] 명시적 계산 안정 조건 (1/6 미만) 안쪽 값
+// (0-1) 정량 평가 : 1 이면 원본 CT 기준 각도 평가 [사용자 결정 : 약한 평활 후 중앙차분]
+const int   EVAL_REF = 1;
+const int   REF_R = 3;                  // 기준 평활 반경 (3 sigma)
+const float REF_SIGMA = 1.0f;           // 기준 평활 폭 [사용자 결정 : sigma = 1]
+const float REF_MIN = 1e-3f;            // 기준 그래디언트 길이가 이 이하면 평가에서 뺌 (사실상 0 인 곳만)
 
 // GPU 메모리
 unsigned char* d_vol = 0;   // 이진 볼륨
@@ -108,6 +149,13 @@ float* d_stat = 0;
 // (국제v1) 가우시안 평활 : 실수 볼륨 두 장 (축마다 번갈아 씀). 가우시안 렌더 동안만 있음
 float* d_g1 = 0;
 float* d_g2 = 0;
+// (국제v2)
+int* d_fbCount = 0;         // (0-2) 폴백 화소 수
+float* refHost = 0;         // (0-1) 이진화 전 원본 값 (CPU, float)
+float* d_ref = 0;           // (0-1) 평활한 원본 (GPU)
+float* d_ang = 0;           // (0-1) 화소마다 각도
+float* d_pointN = 0;        // (1-4) 교차점마다 1차 법선 (전처리 중에만)
+float* d_Aprev = 0;         // (1-4) 사전 패스의 직전 장 1차 공분산
 
 // cumian_국제_v1_반복병합 의 창구 함수
 void GpuSetDim(int volx, int voly, int volz, int byCount, int bxCount);   // (2차_4차) 볼륨 크기를 GPU 상수로
@@ -117,7 +165,19 @@ void GpuStep1(const int* d_lineStart, const short* d_linePos, float* d_Aslice, i
 void GpuStep2(const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
 	float sn, float st, float sr, float rhoLo, float rhoHi, int iterMax, float epsDeg, float* d_stat);   // 2단계 (z 한 장, 국제v1 : 반복)
 void GpuRenderCov(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_cov, unsigned char* d_img,
-	const float* e, const float* u, const float* v, const float* w, float pix);                // 렌더 : 협대역 공분산 보간 (제안)
+	const float* e, const float* u, const float* v, const float* w, float pix, int markFallback, int* d_fbCount);   // 렌더 : 제안 (국제v2 : 폴백 표시)
+void GpuPointNormal(const int* d_lineStart, const short* d_linePos, const float* d_Aprev, const float* d_Acur, int z, float* d_pointN);   // (1-4)
+void GpuStep2Detail(const int* d_lineStart, const short* d_linePos, const float* d_pointN, const float* d_Aslice, float* d_Bslice, int z,
+	float sn, float st, float sr, float rhoLo, float rhoHi, int iterMax, float epsDeg,
+	float tau2, int bilIter, float fbLo, float fbHi, float gLo, float gHi, float* d_stat, int iterCap);                       // (1-4)
+void GpuEvalCov(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_cov, const float* d_ref, float refMin, float* d_ang,
+	const float* e, const float* u, const float* v, const float* w, float pix);                // (0-1)
+void GpuEvalG(const unsigned char* d_vol, const unsigned char* d_bM, const float* d_g, const float* d_ref, float refMin, float* d_ang,
+	const float* e, const float* u, const float* v, const float* w, float pix);                // (0-1)
+void GpuEvalCD(const unsigned char* d_vol, const unsigned char* d_bM, const float* d_ref, float refMin, float* d_ang,
+	const float* e, const float* u, const float* v, const float* w, float pix);                // (0-1)
+void GpuInitPhi(const unsigned char* d_vol, float* d_phi, size_t n);                           // (1-5)
+void GpuWhitStep(const float* d_p, float* d_q, const unsigned char* d_vol, float dt, size_t n);   // (1-5)
 void GpuToFloat(const unsigned char* d_vol, float* d_g, size_t n);                             // (국제v1) 이진 -> 실수 볼륨
 void GpuBlur1D(const float* d_src, float* d_dst, int axis, int R, float sigma, size_t n);     // (국제v1) 한 축 가우시안
 void GpuRenderG(const unsigned char* d_vol, const unsigned char* d_bM, const float* d_g, unsigned char* d_img,
@@ -145,6 +205,7 @@ void FileRead(int f)
 			else if (FILE_TYPE[f] == 1) d = ((unsigned short*)buf.data())[k];
 			else                        d = ((short*)buf.data())[k];
 			vol[z * nSlice + k] = (d >= ISO);
+			if (refHost) refHost[(size_t)z * nSlice + k] = (float)d;   // (국제v2 0-1) 원본 값 보관
 		}
 	}
 	std::cout << "  읽은 바이트 " << total << " / 필요 " << (long long)nSlice * VOLZ * bytes << std::endl;   // [로그]
@@ -241,8 +302,96 @@ void RenderCov() {
 	float e3[3], u3[3], v3[3], w3[3];
 	Camera(e3, u3, v3, w3);
 	auto start = std::chrono::high_resolution_clock::now();
-	GpuRenderCov(d_vol, d_bM, d_idx, d_P, d_img, e3, u3, v3, w3, FILE_PIXEL[CUR]);
+	GpuRenderCov(d_vol, d_bM, d_idx, d_P, d_img, e3, u3, v3, w3, FILE_PIXEL[CUR], 0, d_fbCount);
 	FetchImage(start);
+}
+
+// (국제v2 0-2) 폴백 화소를 빨강으로 칠한 렌더 + 폴백 화소 수
+void RenderCovFallback() {
+	float e3[3], u3[3], v3[3], w3[3];
+	Camera(e3, u3, v3, w3);
+	CudaCheck(cudaMemset(d_fbCount, 0, sizeof(int)), "폴백 수 초기화");
+	auto start = std::chrono::high_resolution_clock::now();
+	GpuRenderCov(d_vol, d_bM, d_idx, d_P, d_img, e3, u3, v3, w3, FILE_PIXEL[CUR], 1, d_fbCount);
+	FetchImage(start);
+	int fb = 0;
+	CudaCheck(cudaMemcpy(&fb, d_fbCount, sizeof(int), cudaMemcpyDeviceToHost), "폴백 수 복사");
+	printf("  [0-2] 폴백 화소 %d 개 (화면 %d 화소 중 %.3f %%)\n", fb, WIDTH * HEIGHT, 100.0 * fb / (WIDTH * HEIGHT));   // [로그]
+}
+
+// (국제v2 0-1) 기준 볼륨 : 원본 -> 가우시안 (REF_R, REF_SIGMA). d_g1 을 임시로 씀
+void PrepRef() {
+	size_t nVox = (size_t)VOLX * VOLY * VOLZ;
+	CudaCheck(cudaMemcpy(d_g1, refHost, nVox * sizeof(float), cudaMemcpyHostToDevice), "원본 복사");
+	GpuBlur1D(d_g1, d_ref, 0, REF_R, REF_SIGMA, nVox);
+	GpuBlur1D(d_ref, d_g1, 1, REF_R, REF_SIGMA, nVox);
+	GpuBlur1D(d_g1, d_ref, 2, REF_R, REF_SIGMA, nVox);
+	CudaCheck(cudaGetLastError(), "기준 평활 실행");
+	CudaCheck(cudaDeviceSynchronize(), "기준 평활 수행");
+}
+
+// (국제v2 0-1) 각도 -> 색 (0 파랑, 5 하늘, 10 초록, 15 노랑, 20 이상 빨강)
+void AngColor(float a, unsigned char c[3]) {
+	if (a < 0) { c[0] = c[1] = c[2] = 0; return; }
+	const float K[5][3] = { {0,0,255}, {0,200,255}, {0,200,0}, {255,230,0}, {255,0,0} };
+	float t = a / 5.0f;
+	if (t >= 4) { c[0] = 255; c[1] = 0; c[2] = 0; return; }
+	int i = (int)t; float f = t - i;
+	for (int k = 0; k < 3; k++) c[k] = (unsigned char)(K[i][k] * (1 - f) + K[i + 1][k] * f);
+}
+
+// (국제v2 0-1) d_ang 를 받아 평균·95% 출력, 각도 지도 저장, csv 한 줄
+void EvalReport(int f, const char* method) {
+	int nPix = WIDTH * HEIGHT;
+	std::vector<float> ang(nPix);
+	CudaCheck(cudaDeviceSynchronize(), "평가 수행");
+	CudaCheck(cudaMemcpy(ang.data(), d_ang, nPix * sizeof(float), cudaMemcpyDeviceToHost), "각도 복사");
+	std::vector<float> v;
+	double sum = 0;
+	for (int i = 0; i < nPix; i++) if (ang[i] >= 0) { v.push_back(ang[i]); sum += ang[i]; }
+	float mean = v.empty() ? 0 : (float)(sum / v.size()), p95 = 0;
+	if (!v.empty()) { std::sort(v.begin(), v.end()); p95 = v[(size_t)(v.size() * 0.95)]; }
+	printf("  [0-1] %-10s : 평가 화소 %zu 개, 평균 %.3f 도, 95%% %.3f 도\n", method, v.size(), mean, p95);   // [로그]
+	for (int y = 0; y < HEIGHT; y++) for (int x = 0; x < WIDTH; x++) AngColor(ang[y * WIDTH + x], MyTexture[y][x]);
+	char name[256];
+	snprintf(name, sizeof(name), "%d_%s_err_%s.bmp", f + 1, OUT_NAME, method);
+	SaveBMP(name);
+	FILE* fp = fopen("eval_intl2.csv", "a");
+	if (fp) { fprintf(fp, "%d,%s,%zu,%.4f,%.4f\n", f + 1, method, v.size(), mean, p95); fclose(fp); }
+}
+void EvalCov(int f, const char* presetName) {
+	float e3[3], u3[3], v3[3], w3[3]; Camera(e3, u3, v3, w3);
+	GpuEvalCov(d_vol, d_bM, d_idx, d_P, d_ref, REF_MIN, d_ang, e3, u3, v3, w3, FILE_PIXEL[CUR]);
+	CudaCheck(cudaGetLastError(), "평가 실행");
+	char name[32]; snprintf(name, sizeof(name), "cov_%s", presetName);
+	EvalReport(f, name);
+}
+// (1-5) Whitaker 평가 (렌더·평가는 가우시안과 같은 경로 : 이진 표면 위치에서 phi 의 중앙차분)
+void EvalWhit(int f, const float* d_phi, int it) {
+	float e3[3], u3[3], v3[3], w3[3]; Camera(e3, u3, v3, w3);
+	GpuEvalG(d_vol, d_bM, d_phi, d_ref, REF_MIN, d_ang, e3, u3, v3, w3, FILE_PIXEL[CUR]);
+	CudaCheck(cudaGetLastError(), "평가 실행");
+	char name[32]; snprintf(name, sizeof(name), "whit%d", it);
+	EvalReport(f, name);
+}
+// (1-5) 띠 배열 해제 (설정마다 전처리를 다시 하므로)
+void FreeBand() {
+	if (d_idx) CudaCheck(cudaFree(d_idx), "d_idx 해제");
+	if (d_P) CudaCheck(cudaFree(d_P), "d_P 해제");
+	d_idx = 0; d_P = 0;
+}
+void EvalCD(int f) {
+	float e3[3], u3[3], v3[3], w3[3]; Camera(e3, u3, v3, w3);
+	GpuEvalCD(d_vol, d_bM, d_ref, REF_MIN, d_ang, e3, u3, v3, w3, FILE_PIXEL[CUR]);
+	CudaCheck(cudaGetLastError(), "평가 실행");
+	EvalReport(f, "cd_binary");
+}
+void EvalG(int f, const float* d_g, int R) {
+	float e3[3], u3[3], v3[3], w3[3]; Camera(e3, u3, v3, w3);
+	GpuEvalG(d_vol, d_bM, d_g, d_ref, REF_MIN, d_ang, e3, u3, v3, w3, FILE_PIXEL[CUR]);
+	CudaCheck(cudaGetLastError(), "평가 실행");
+	char name[32]; snprintf(name, sizeof(name), "gauss_R%d", R);
+	EvalReport(f, name);
 }
 
 // (국제v1) 평활 볼륨 d_g 로 렌더 (비교 : 가우시안 평활 + 중앙차분, 표면 위치는 이진 볼륨 그대로)
@@ -305,7 +454,11 @@ void BuildLines() {
 //  장 z 에서 2단계가 1차 공분산을 읽는 곳은 "자기 격자점" 하나뿐 (이웃은 이진 볼륨에서 읽음)
 //  -> 1차 공분산은 그 장 것만 있으면 된다 = 장 버퍼 하나로 충분
 //  띠 번호는 z 순서, 장 안에서는 (y, x) 순서로 0, 1, 2, ... (= 볼륨 전체 격자점 번호 순서)
-void Preprocess() {
+void Preprocess(int preset) {
+	const DetailPreset& P = PRESET[preset];
+	printf("  [설정 %s] 세부 %s", P.name, P.detail ? "켬" : "끔");   // [로그]
+	if (P.detail) printf(" : tau %.0f도, 양방향 %d회, 폴백 %.2f~%.2f, 문턱 %.0f~%.0f도", P.tauDeg, P.bilIter, P.fbLo, P.fbHi, P.gLo, P.gHi);
+	printf("\n");
 	int nSlice = VOLX * VOLY;                  // 한 장의 격자점 수
 	size_t nVox = (size_t)nSlice * VOLZ;       // 볼륨 전체 격자점 수
 	size_t sliceBytes = (size_t)nSlice * 6 * sizeof(float);
@@ -315,11 +468,30 @@ void Preprocess() {
 	M_BAND = 0;
 
 	// (국제v1) 반복 로그 비우기
-	CudaCheck(cudaMemset(d_stat, 0, 2 * ITER_CAP * sizeof(float)), "로그 초기화");
+	CudaCheck(cudaMemset(d_stat, 0, (2 * ITER_CAP + 4) * sizeof(float)), "로그 초기화");
 
 	auto preStart = std::chrono::high_resolution_clock::now();
 	BuildLines();   // (v2) 교차점 목록 (전처리 시간에 포함)
 	auto lineEnd = std::chrono::high_resolution_clock::now();
+
+	// (국제v2 1-4) 사전 패스 : 장마다 1단계 -> 양 끝이 장 z-1, z 인 교차점의 1차 법선 채우기
+	if (P.detail) {
+		CudaCheck(cudaMalloc(&d_pointN, (size_t)N_CROSS * 3 * sizeof(float) + 12), "d_pointN 할당");
+		CudaCheck(cudaMemset(d_pointN, 0, (size_t)N_CROSS * 3 * sizeof(float) + 12), "d_pointN 초기화");
+		CudaCheck(cudaMalloc(&d_Aprev, sliceBytes), "d_Aprev 할당");
+		CudaCheck(cudaMemset(d_Aprev, 0, sliceBytes), "d_Aprev 초기화");
+		for (int z = 0; z < VOLZ; z++) {
+			CudaCheck(cudaMemset(d_Aslice, 0, sliceBytes), "A 장 초기화");
+			GpuStep1(d_lineStart, d_linePos, d_Aslice, z, R_KER, SIGMA);
+			GpuPointNormal(d_lineStart, d_linePos, d_Aprev, d_Aslice, z, d_pointN);
+			CudaCheck(cudaGetLastError(), "교차점 법선 실행");
+			CudaCheck(cudaMemcpy(d_Aprev, d_Aslice, sliceBytes, cudaMemcpyDeviceToDevice), "장 넘기기");
+		}
+		printf("  [1-4] 교차점 1차 법선 : %d 개, %.1f MB (전처리 중에만)\n", N_CROSS, (double)N_CROSS * 3 * sizeof(float) / (1024 * 1024));   // [로그]
+	}
+	float tau2 = sinf(P.tauDeg * 3.14159265f / 180.0f);
+	tau2 = tau2 * tau2;
+
 	for (int z = 0; z < VOLZ; z++) {
 		// 장 버퍼 비우기 : 기존의 "볼륨 전체를 0 으로 초기화" 와 같은 역할 (띠 밖 = 0)
 		CudaCheck(cudaMemset(d_Aslice, 0, sliceBytes), "A 장 초기화");
@@ -328,7 +500,11 @@ void Preprocess() {
 		// 1단계 -> 2단계 (같은 장)
 		GpuStep1(d_lineStart, d_linePos, d_Aslice, z, R_KER, SIGMA);
 		CudaCheck(cudaGetLastError(), "1단계 실행");
-		GpuStep2(d_lineStart, d_linePos, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG, d_stat);
+		if (P.detail)   // (국제v2 1-4)
+			GpuStep2Detail(d_lineStart, d_linePos, d_pointN, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG,
+				tau2, P.bilIter, P.fbLo, P.fbHi, P.gLo, P.gHi, d_stat, ITER_CAP);
+		else
+			GpuStep2(d_lineStart, d_linePos, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG, d_stat);
 		CudaCheck(cudaGetLastError(), "2단계 실행");
 
 		// 그 장의 2차 공분산을 CPU 로 (cudaMemcpy 는 앞의 커널이 끝날 때까지 기다림)
@@ -358,11 +534,18 @@ void Preprocess() {
 		<< "  (그중 교차점 목록 " << std::chrono::duration_cast<std::chrono::milliseconds>(lineEnd - preStart).count() << " ms)" << std::endl;   // [로그]
 
 	// (국제v1) 회차별 평균 변화각 : 회차 it 에서 n0 -> 이번 결과 법선이 돈 각의 평균. 작아지는 회차 = 이득이 없어지는 회차
-	float stat[2 * ITER_CAP];
-	CudaCheck(cudaMemcpy(stat, d_stat, 2 * ITER_CAP * sizeof(float), cudaMemcpyDeviceToHost), "로그 복사");
+	float stat[2 * ITER_CAP + 4];
+	CudaCheck(cudaMemcpy(stat, d_stat, (2 * ITER_CAP + 4) * sizeof(float), cudaMemcpyDeviceToHost), "로그 복사");
 	for (int it = 0; it < ITER_MAX; it++) {
 		float n = stat[2 * it + 1];
 		printf("  [반복] 회차 %d : 격자점 %.0f 개, 평균 변화각 %.4f 도\n", it + 1, n, n > 0 ? stat[2 * it] / n : 0.0f);   // [로그]
+	}
+	if (P.detail) {   // (국제v2 1-4) 문턱 비율
+		float g0 = stat[2 * ITER_CAP], g1 = stat[2 * ITER_CAP + 1], g2 = stat[2 * ITER_CAP + 2], gt = g0 + g1 + g2;
+		printf("  [1-4] 세부 문턱 : 꺼짐 %.1f %%, 섞임 %.1f %%, 켜짐 %.1f %% (격자점 %.0f 개)\n", 100 * g0 / gt, 100 * g1 / gt, 100 * g2 / gt, gt);   // [로그]
+		CudaCheck(cudaFree(d_pointN), "d_pointN 해제");
+		CudaCheck(cudaFree(d_Aprev), "d_Aprev 해제");
+		d_pointN = 0; d_Aprev = 0;
 	}
 
 	// (v2) 교차점 목록은 전처리에서만 씀 -> 해제 (렌더 상주 메모리에는 없음)
@@ -410,6 +593,7 @@ void MyInit(int f) {
 	//CPU 메모리 : 이진 볼륨(0/1)과 블록만. 원본은 FileRead 에서 한 장씩만 잡았다 버림
 	vol = (unsigned char*)malloc(nVox);
 	bM = (unsigned char*)malloc(nBlk);
+	if (EVAL_REF) refHost = (float*)malloc(nVox * sizeof(float));   // (국제v2 0-1)
 	FileRead(f);   // 읽기 + 캐스팅 + 이진화
 	printf("binarized (ISO = %d, inside : d >= ISO)\n", ISO);
 
@@ -427,7 +611,9 @@ void MyInit(int f) {
 	CudaCheck(cudaMalloc(&d_Bslice, sliceBytes), "d_Bslice 할당");
 	Bslice = (float*)malloc(sliceBytes);
 	CudaCheck(cudaMalloc(&d_img, WIDTH * HEIGHT * 3), "d_img 할당");
-	CudaCheck(cudaMalloc(&d_stat, 2 * ITER_CAP * sizeof(float)), "d_stat 할당");   // (국제v1)
+	CudaCheck(cudaMalloc(&d_stat, (2 * ITER_CAP + 4) * sizeof(float)), "d_stat 할당");   // (국제v1, 국제v2 : 문턱 칸 +4)
+	CudaCheck(cudaMalloc(&d_fbCount, sizeof(int)), "d_fbCount 할당");                     // (국제v2 0-2)
+	CudaCheck(cudaMalloc(&d_ang, (size_t)WIDTH * HEIGHT * sizeof(float)), "d_ang 할당");  // (국제v2 0-1)
 	std::cout << "GPU 메모리 : 장 버퍼 A, B 각 " << sliceBytes / (1024 * 1024) << " MB" << std::endl;
 }
 
@@ -438,12 +624,14 @@ void MyFree() {
 	CudaCheck(cudaFree(d_Aslice), "d_Aslice 해제");   // (v1)
 	CudaCheck(cudaFree(d_Bslice), "d_Bslice 해제");   // (v1)
 	CudaCheck(cudaFree(d_img), "d_img 해제");
-	CudaCheck(cudaFree(d_idx), "d_idx 해제");         // (v1)
-	CudaCheck(cudaFree(d_P), "d_P 해제");             // (v1)
+	FreeBand();                                       // (v1, 국제v2 : 설정마다 해제하므로 남은 것만)
 	CudaCheck(cudaFree(d_stat), "d_stat 해제");       // (국제v1)
-	d_vol = 0; d_bM = 0; d_Aslice = 0; d_Bslice = 0; d_img = 0; d_idx = 0; d_P = 0; d_stat = 0;
+	CudaCheck(cudaFree(d_fbCount), "d_fbCount 해제"); // (국제v2)
+	CudaCheck(cudaFree(d_ang), "d_ang 해제");         // (국제v2)
+	d_vol = 0; d_bM = 0; d_Aslice = 0; d_Bslice = 0; d_img = 0; d_idx = 0; d_P = 0; d_stat = 0; d_fbCount = 0; d_ang = 0;
 	free(vol); free(bM); free(Bslice);
-	vol = 0; bM = 0; Bslice = 0;
+	if (refHost) free(refHost);
+	vol = 0; bM = 0; Bslice = 0; refHost = 0;
 	std::cout << "해제 완료" << std::endl;   // [로그]
 }
 
@@ -477,28 +665,63 @@ int main(int argc, char** argv) {
 	for (int f = 0; f < FILE_COUNT; f++) {
 		MyInit(f);
 
-		//==================== (v2) 전처리 : 교차점 목록 -> 장 단위 1단계 -> 2단계 -> 띠 고르기 ====================
-		Preprocess();
-
-		//==================== 제안 : 공분산 렌더 + 저장 ====================
-		RenderCov();
 		char outName[256];
-		snprintf(outName, sizeof(outName), "%d_%s_cov.bmp", f + 1, OUT_NAME);
-		SaveBMP(outName);
-
-		//==================== (국제v1) 비교 : 가우시안 평활 R 마다 렌더 + 저장 ====================
 		size_t nVox = (size_t)VOLX * VOLY * VOLZ;
 		CudaCheck(cudaMalloc(&d_g1, nVox * sizeof(float)), "d_g1 할당");
 		CudaCheck(cudaMalloc(&d_g2, nVox * sizeof(float)), "d_g2 할당");
+		if (EVAL_REF) {   // (국제v2 0-1) 기준 볼륨은 데이터마다 한 번
+			CudaCheck(cudaMalloc(&d_ref, nVox * sizeof(float)), "d_ref 할당");
+			PrepRef();
+			EvalCD(f);
+		}
+
+		//==================== 제안 : 설정마다 전처리 -> 렌더 -> (0-2) 폴백 표시 -> (0-1) 평가 ====================
+		for (int r = 0; r < RUN_COUNT; r++) {
+			int pr = RUN_PRESETS[r];
+			Preprocess(pr);
+			RenderCov();
+			snprintf(outName, sizeof(outName), "%d_%s_cov_%s.bmp", f + 1, OUT_NAME, PRESET[pr].name);
+			SaveBMP(outName);
+			if (MARK_FALLBACK) {
+				RenderCovFallback();
+				snprintf(outName, sizeof(outName), "%d_%s_cov_%s_fallback.bmp", f + 1, OUT_NAME, PRESET[pr].name);
+				SaveBMP(outName);
+			}
+			if (EVAL_REF) EvalCov(f, PRESET[pr].name);
+			FreeBand();
+		}
+
+		//==================== 비교 : 가우시안 R 마다 ====================
 		for (int g = 0; g < GAUSS_COUNT; g++) {
 			const float* d_g = PrepGauss(GAUSS_R[g]);
 			RenderG(d_g);
 			snprintf(outName, sizeof(outName), "%d_%s_gauss_R%d.bmp", f + 1, OUT_NAME, GAUSS_R[g]);
 			SaveBMP(outName);
+			if (EVAL_REF) EvalG(f, d_g, GAUSS_R[g]);
+		}
+
+		//==================== (1-5) 비교 : Whitaker 제약 평활 (누적 반복) ====================
+		{
+			auto t0 = std::chrono::high_resolution_clock::now();
+			GpuInitPhi(d_vol, d_g1, nVox);
+			int doneIt = 0;
+			float* a = d_g1; float* b = d_g2;
+			for (int w = 0; w < WHIT_COUNT; w++) {
+				while (doneIt < WHIT_ITERS[w]) { GpuWhitStep(a, b, d_vol, WHIT_DT, nVox); float* t = a; a = b; b = t; doneIt++; }
+				CudaCheck(cudaGetLastError(), "Whitaker 실행");
+				CudaCheck(cudaDeviceSynchronize(), "Whitaker 수행");
+				auto t1 = std::chrono::high_resolution_clock::now();
+				printf("  Whitaker %d 회 : 누적 %.1f ms\n", doneIt, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() * 0.001);   // [로그]
+				RenderG(a);
+				snprintf(outName, sizeof(outName), "%d_%s_whit%d.bmp", f + 1, OUT_NAME, doneIt);
+				SaveBMP(outName);
+				if (EVAL_REF) EvalWhit(f, a, doneIt);
+			}
 		}
 		CudaCheck(cudaFree(d_g1), "d_g1 해제");
 		CudaCheck(cudaFree(d_g2), "d_g2 해제");
 		d_g1 = 0; d_g2 = 0;
+		if (d_ref) { CudaCheck(cudaFree(d_ref), "d_ref 해제"); d_ref = 0; }
 
 		MyFree();
 	}
