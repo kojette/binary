@@ -1,4 +1,33 @@
-﻿// main_국제_v2_진단평가세부 : 국제_v1 + (0-2) 폴백 화소 표시 + (0-1) 원본 CT 기준 정량 평가 + (1-4) 세부 모드 + (1-5) Whitaker 비교
+﻿// main_국제_v6_면위게이트 : 국제_v5_1회차폴백 + 최종안 후보 비교
+// 짝 : cumian_국제_v6_면위게이트.cpp (.cu 로 바꿔서 빌드)
+// 바뀐 것 (v5 대비, "(국제v6)" 표시한 곳만)
+//   - PRESET 11 = pl (면 위 기준점만), 12 = gt (게이트만), 13 = pg (둘 다 = 최종안)
+//   - SIGMA_T_SMALL : 게이트가 켜진 곳의 표면 방향 폭
+//   - 기본 실행 = nb / pl / gt / pg, 데이터 3개 모두
+//   - 저장 이름 intl6, 평가표 eval_intl6.csv, 로그에 [게이트] 한 줄
+// (아래는 v5 머리 주석)
+// main_국제_v5_1회차폴백 : 국제_v4_방향상쇄 + 1회차에만 섞기 비교
+// 짝 : cumian_국제_v5_1회차폴백.cpp (.cu 로 바꿔서 빌드)
+// 바뀐 것 (v4 대비, "(국제v5)" 표시한 줄만)
+//   - PRESET 10 = r1 (1회차에만 섞기)
+//   - 기본 실행 = it3 (매 회차 섞기) / nb (섞기 없음) / r1, 데이터 3개 모두, SIGMA_T = 4
+//   - 저장 이름 intl5, 평가표 eval_intl5.csv
+// (아래는 v4 머리 주석)
+// main_국제_v4_방향상쇄 : 국제_v3_배율비계단 + 판과 모서리를 가르는 새 신호 c (방향 상쇄) 비교
+// 짝 : cumian_국제_v4_방향상쇄.cpp (.cu 로 바꿔서 빌드)
+// 바뀐 것 (v3 대비, "(국제v4)" 표시한 줄만)
+//   - PRESET 8 = c (c 로 판이라 본 곳만 섞기), 9 = nb (섞기 없음). useQ -> gate
+//   - 기본 실행 = it3 (늘 섞기) / q / c / nb.  저장 이름 intl4, 평가표 eval_intl4.csv
+// (아래는 v3 머리 주석)
+// main_국제_v3_배율비계단 : 국제_v2 (binary new 브랜치 e9e96d4) + 2차 커널의 크기·모양 정하는 식 후보 비교
+// 짝 : cumian_국제_v3_배율비계단.cpp (.cu 로 바꿔서 빌드)
+// 바뀐 것 (main_국제_v2 대비, "(국제v3)" 표시한 줄만)
+//   - PRESET 4 ~ 7 추가 : q (Q 만) / d (D 만) / qd (Q + D) / cov (통째). 0 ~ 3 은 그대로
+//   - RUN_FILES : 앞에서부터 몇 개 데이터를 돌릴지. 가벼운 테스트라 1 (bighead 만)
+//   - RUN_WHIT  : Whitaker 비교를 돌릴지. 가벼운 테스트라 0
+//   - 저장 이름 intl3qd, 평가표 eval_intl3qd.csv
+// (아래는 main_국제_v2 머리 주석)
+// main_국제_v2_진단평가세부 : 국제_v1 + (0-2) 폴백 화소 표시 + (0-1) 원본 CT 기준 정량 평가 + (1-4) 세부 모드 + (1-5) Whitaker 비교
 // 짝 : cumian_국제_v2_진단평가세부.cpp (.cu 로 바꿔서 빌드)
 // 바뀐 것 (main_국제_v1 대비)
 //   - 설정 상수 : MARK_FALLBACK / DETAIL_* / EVAL_REF, REF_* (아래 "국제v2 설정" 묶음)
@@ -57,7 +86,7 @@ const int   FILE_Z[FILE_COUNT] = { 225, 300, 552 };      // 파일 크기 ÷ (51
 //  뼈 문턱 250 HU (250 / 300 / 350 비교 후 고정. 2·3 은 히스토그램에 뼈 봉우리가 없어 골짜기를 못 찾음)
 const int   FILE_ISO_HU[FILE_COUNT] = { 120, 250, 250 };
 const int   FILE_HU_OFS[FILE_COUNT] = { 0, 1024, 0 };
-const char* OUT_NAME = "intl2";    // 저장 이름 : 데이터번호_v2_slice_base.bmp
+const char* OUT_NAME = "intl6_st3_ref2";   // 저장 이름 : 데이터번호_v2_slice_base.bmp
 // (국제v1) REF_NAME 제거 : v1 사진 비교 안 함
 // 시점 (파일별) : eye = at(볼륨 중심) + EYE_OFS, 화면 위쪽 = UP, 픽셀 하나 = PIXEL 칸
 //  1 bighead : 기존 시점 그대로 (비교용)
@@ -87,7 +116,8 @@ const int   R_KER = 3;                  // 정육면체 창 반경
 const float SIGMA = R_KER / 3.0f;       // 가우시안 폭 (3 sigma = R)
 // 2단계 : 타원체 PCA (국제v1 : 반복)
 const float SIGMA_N = 0.6f;             // 법선 방향 폭
-const float SIGMA_T = 4.0f;             // 표면 방향 폭
+const float SIGMA_T = 3.0f;             // 표면 방향 폭
+const float SIGMA_T_SMALL = 2.0f;       // (국제v6) 양쪽으로 넘친 곳의 표면 방향 폭 [Claude 임시값]
 // (base) 1차 법선을 못 믿는 곳은 구 커널 쪽으로 섞기 : 섞는 비율 = smoothstep(RHO_LO, RHO_HI, 1차 λ3/λ2)
 const float SIGMA_R = 3.0f;             // 구 커널 폭 (3시그마 반경 9)
 const float RHO_LO = 0.25f;             // 1차 λ3/λ2 가 이 이하면 눕힌 타원체 그대로
@@ -108,14 +138,27 @@ const int   MARK_FALLBACK = 1;
 //   1 = ① 균형형  τ 20°, 문턱 2~6°, 폴백 0.4~0.7  (합성 : 모든 형상 손해 ≤ 0.19°, 요철 λ16 13.1 -> 7.8°, 원기둥 r2 95% 14.8°)
 //   2 = ② 요철 우선 τ 10°, 문턱 2~6°, 폴백 0.4~0.7  (합성 : 요철 λ16 7.5°, 원기둥 r2 95% 22°)
 //   3 = ③ 이전 값  τ 10°, 문턱 3~8°, 폴백 0.3~0.6  (합성 : 요철 λ16 6.6°, 원기둥 r2 95% 81°)
-struct DetailPreset { const char* name; int detail; float tauDeg; int bilIter; float fbLo, fbHi, gLo, gHi; };
-const DetailPreset PRESET[4] = {
+// (국제v3) shape : 0 = 기존, 1 = Q·D (K_Step2Shape), 2 = 통째 (K_Step2Cov), 3 = 면 위·게이트 (K_Step2Face, 국제v6. 이때 gate 칸 = mode : 1 면 위, 2 게이트, 3 둘 다).  gate (국제v4) : 0 늘 섞기, 1 = q, 2 = c, 3 섞기 없음, 4 = 1회차에만 (국제v5).  stMax : 표면 방향 폭 상한 (SIGMA_T 와 같으면 D 꺼짐)
+struct DetailPreset { const char* name; int detail; float tauDeg; int bilIter; float fbLo, fbHi, gLo, gHi; int shape; int gate; float stMax; };
+const DetailPreset PRESET[14] = {
 	{ "it3", 0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f },
 	{ "d1",  1, 20.0f, 1, 0.4f, 0.7f, 2.0f, 6.0f },
 	{ "d2",  1, 10.0f, 1, 0.4f, 0.7f, 2.0f, 6.0f },
 	{ "d3",  1, 10.0f, 1, 0.3f, 0.6f, 3.0f, 8.0f },
+	{ "q",   0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, 1, SIGMA_T },   // (국제v3) 4 : Q 만
+	{ "d",   0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, 0, 8.0f },      // (국제v3) 5 : D 만
+	{ "qd",  0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, 1, 8.0f },      // (국제v3) 6 : Q + D
+	{ "cov", 0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 2, 0, 0.0f },      // (국제v3) 7 : 통째 (공분산 모양 그대로)
+	{ "c",   0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, 2, SIGMA_T },   // (국제v4) 8 : c 로 판이라 본 곳만 섞기
+	{ "nb",  0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, 3, SIGMA_T },   // (국제v4) 9 : 섞기 없음
+	{ "r1",  0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 1, 4, SIGMA_T },   // (국제v5) 10 : 1회차에만 섞기
+	{ "pl",  0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 3, 1, SIGMA_T },   // (국제v6) 11 : 면 위 기준점만
+	{ "gt",  0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 3, 2, SIGMA_T },   // (국제v6) 12 : 양쪽 넘침 게이트만
+	{ "pg",  0,  0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 3, 3, SIGMA_T },   // (국제v6) 13 : 둘 다 (최종안)
 };
-const int RUN_PRESETS[] = { 0, 3 };     // 셋 다 보려면 { 0, 3, 1, 2 }
+const int RUN_PRESETS[] = { 9 };   // (국제v6) 섞기 없음 / 면 위만 / 게이트만 / 둘 다. 뺄 것은 여기서 지우면 됨
+const int RUN_FILES = 3;                // (국제v3) 1 = bighead 만, 3 = 데이터 3개 모두
+const int RUN_WHIT = 0;                 // (국제v3) 1 = Whitaker 비교도 돌림
 const int RUN_COUNT = sizeof(RUN_PRESETS) / sizeof(RUN_PRESETS[0]);
 // (1-5) Whitaker 제약 평활 : 평균 곡률 흐름 [사용자 결정], 반복 횟수 여러 값 비교 [사용자 결정]
 const int   WHIT_ITERS[] = { 20, 50, 100 };   // 누적으로 돌며 각 횟수에서 렌더·평가
@@ -123,8 +166,8 @@ const int   WHIT_COUNT = sizeof(WHIT_ITERS) / sizeof(WHIT_ITERS[0]);
 const float WHIT_DT = 0.0625f;                 // [Claude 임시] 명시적 계산 안정 조건 (1/6 미만) 안쪽 값
 // (0-1) 정량 평가 : 1 이면 원본 CT 기준 각도 평가 [사용자 결정 : 약한 평활 후 중앙차분]
 const int   EVAL_REF = 1;
-const int   REF_R = 3;                  // 기준 평활 반경 (3 sigma)
-const float REF_SIGMA = 1.0f;           // 기준 평활 폭 [사용자 결정 : sigma = 1]
+const int   REF_R = 6;                  // 기준 평활 반경 (3 sigma)
+const float REF_SIGMA = 2.0f;           // 기준 평활 폭 [사용자 결정 : sigma = 1]
 const float REF_MIN = 1e-3f;            // 기준 그래디언트 길이가 이 이하면 평가에서 뺌 (사실상 0 인 곳만)
 
 // GPU 메모리
@@ -170,6 +213,12 @@ void GpuPointNormal(const int* d_lineStart, const short* d_linePos, const float*
 void GpuStep2Detail(const int* d_lineStart, const short* d_linePos, const float* d_pointN, const float* d_Aslice, float* d_Bslice, int z,
 	float sn, float st, float sr, float rhoLo, float rhoHi, int iterMax, float epsDeg,
 	float tau2, int bilIter, float fbLo, float fbHi, float gLo, float gHi, float* d_stat, int iterCap);                       // (1-4)
+void GpuStep2Shape(const unsigned char* d_vol, const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
+	float sn, float st, float sr, float rhoLo, float rhoHi, int iterMax, float epsDeg, int gate, float stMax, float* d_stat, int iterCap);   // (국제v3) Q, D, (국제v4) c
+void GpuStep2Face(const unsigned char* d_vol, const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
+	int R1, float sigma1, float sn, float st, float stSmall, int iterMax, float epsDeg, int mode, float* d_stat, int iterCap);   // (국제v6)
+void GpuStep2Cov(const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
+	float sn, float st, int iterMax, float epsDeg, float* d_stat);                                 // (국제v3) 통째
 void GpuEvalCov(const unsigned char* d_vol, const unsigned char* d_bM, const int* d_idx, const float* d_cov, const float* d_ref, float refMin, float* d_ang,
 	const float* e, const float* u, const float* v, const float* w, float pix);                // (0-1)
 void GpuEvalG(const unsigned char* d_vol, const unsigned char* d_bM, const float* d_g, const float* d_ref, float refMin, float* d_ang,
@@ -356,7 +405,7 @@ void EvalReport(int f, const char* method) {
 	char name[256];
 	snprintf(name, sizeof(name), "%d_%s_err_%s.bmp", f + 1, OUT_NAME, method);
 	SaveBMP(name);
-	FILE* fp = fopen("eval_intl2.csv", "a");
+	FILE* fp = fopen("eval_intl6_st3_ref2.csv", "a");
 	if (fp) { fprintf(fp, "%d,%s,%zu,%.4f,%.4f\n", f + 1, method, v.size(), mean, p95); fclose(fp); }
 }
 void EvalCov(int f, const char* presetName) {
@@ -503,6 +552,12 @@ void Preprocess(int preset) {
 		if (P.detail)   // (국제v2 1-4)
 			GpuStep2Detail(d_lineStart, d_linePos, d_pointN, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG,
 				tau2, P.bilIter, P.fbLo, P.fbHi, P.gLo, P.gHi, d_stat, ITER_CAP);
+		else if (P.shape == 1)   // (국제v3) Q, D
+			GpuStep2Shape(d_vol, d_lineStart, d_linePos, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG, P.gate, P.stMax, d_stat, ITER_CAP);
+		else if (P.shape == 3)   // (국제v6) 면 위 기준점, 게이트
+			GpuStep2Face(d_vol, d_lineStart, d_linePos, d_Aslice, d_Bslice, z, R_KER, SIGMA, SIGMA_N, SIGMA_T, SIGMA_T_SMALL, ITER_MAX, EPS_DEG, P.gate, d_stat, ITER_CAP);
+		else if (P.shape == 2)   // (국제v3) 통째
+			GpuStep2Cov(d_lineStart, d_linePos, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, ITER_MAX, EPS_DEG, d_stat);
 		else
 			GpuStep2(d_lineStart, d_linePos, d_Aslice, d_Bslice, z, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG, d_stat);
 		CudaCheck(cudaGetLastError(), "2단계 실행");
@@ -539,6 +594,14 @@ void Preprocess(int preset) {
 	for (int it = 0; it < ITER_MAX; it++) {
 		float n = stat[2 * it + 1];
 		printf("  [반복] 회차 %d : 격자점 %.0f 개, 평균 변화각 %.4f 도\n", it + 1, n, n > 0 ? stat[2 * it] / n : 0.0f);   // [로그]
+	}
+	if (P.shape == 1) {   // (국제v3) Q, D 가 실제로 작동한 격자점 수
+		printf("  [판별] 잰 격자점 %.0f 개, 그중 섞기를 끈 것 %.0f 개\n", stat[2 * ITER_CAP], stat[2 * ITER_CAP + 1]);   // [로그]
+		printf("  [D] 폭이 넓어진 격자점 %.0f 개\n", stat[2 * ITER_CAP + 2]);   // [로그]
+	}
+	if (P.shape == 3 && (P.gate & 2)) {   // (국제v6)
+		float g0 = stat[2 * ITER_CAP], g1 = stat[2 * ITER_CAP + 1];
+		printf("  [게이트] 잰 격자점 %.0f 개, 켜진 것 %.0f 개 (%.1f %%)\n", g0, g1, g0 > 0 ? 100.0f * g1 / g0 : 0.0f);   // [로그]
 	}
 	if (P.detail) {   // (국제v2 1-4) 문턱 비율
 		float g0 = stat[2 * ITER_CAP], g1 = stat[2 * ITER_CAP + 1], g2 = stat[2 * ITER_CAP + 2], gt = g0 + g1 + g2;
@@ -662,7 +725,7 @@ int main(int argc, char** argv) {
 		R_KER, SIGMA, SIGMA_N, SIGMA_T, SIGMA_R, RHO_LO, RHO_HI, ITER_MAX, EPS_DEG);
 	if (ITER_MAX > ITER_CAP) { printf("ITER_MAX 가 ITER_CAP 보다 큼\n"); return 1; }
 
-	for (int f = 0; f < FILE_COUNT; f++) {
+	for (int f = 0; f < RUN_FILES; f++) {   // (국제v3) FILE_COUNT -> RUN_FILES
 		MyInit(f);
 
 		char outName[256];
@@ -701,7 +764,7 @@ int main(int argc, char** argv) {
 		}
 
 		//==================== (1-5) 비교 : Whitaker 제약 평활 (누적 반복) ====================
-		{
+		if (RUN_WHIT) {   // (국제v3)
 			auto t0 = std::chrono::high_resolution_clock::now();
 			GpuInitPhi(d_vol, d_g1, nVox);
 			int doneIt = 0;

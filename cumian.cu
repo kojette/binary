@@ -1,4 +1,26 @@
-﻿// cumian_국제_v2_진단평가세부 : GPU 커널 + 창구 함수 (내용은 .cu, 확장자만 .cpp. 빌드할 때는 .cu 로 바꿀 것)
+﻿// cumian_국제_v6_면위게이트 : 국제_v5_1회차폴백 + 최종안 후보 (면 위 기준점, 양쪽 넘침 게이트)
+//   기존 커널은 한 글자도 바꾸지 않음. 추가만 : dCentroid1, dGatherFace, dRefineFace, dOverflowBoth, K_Step2Face, GpuStep2Face
+//   mode = 0 이면 v5 의 nb (섞기 없음) 와 같은 결과여야 함 (검증 항목)
+//   빌드할 때는 .cu 로 바꿀 것
+// (아래는 v5 머리 주석)
+// cumian_국제_v5_1회차폴백 : 국제_v4_방향상쇄 + 1회차에만 섞기 (gate = 4)
+//   바뀐 곳 (v4 대비) : K_Step2Shape 안의 한 줄뿐. 1회차가 끝나면 섞기를 끔 -> 둥근 커널은 출발에만 쓰고 2회차부터 납작한 커널로 다듬음
+//   빌드할 때는 .cu 로 바꿀 것
+// (아래는 v4 머리 주석)
+// cumian_국제_v4_방향상쇄 : 국제_v3_배율비계단 + 판과 모서리를 가르는 새 신호 c (방향 상쇄)
+//   바뀐 곳 (v3 대비) : dCancel 추가, K_Step2Shape / GpuStep2Shape 의 useQ -> gate (0 늘 섞기, 1 q, 2 c, 3 섞기 없음) 와 vol 인자. 나머지는 그대로
+//   gate = 0, stMax = st 이면 K_Step2 와 같은 결과여야 함 (검증 항목)
+//   빌드할 때는 .cu 로 바꿀 것. sigma 3 과 문턱 0.25 ~ 0.35 는 합성 실험에서 정한 임시값
+// (아래는 v3 머리 주석)
+// cumian_국제_v3_배율비계단 : 국제_v2 (binary new 브랜치 e9e96d4) + 2차 커널의 크기·모양 정하는 식 후보
+//   기존 커널·창구 함수는 한 글자도 바꾸지 않음. 아래만 추가
+//   [Q 배율비]    dScaleRatio : 둥근 커널을 sigma 2 -> 4 로 키울 때 sqrt(rho) 가 몇 배가 되는가. 판 ~0.5, 모서리 ~1, 휜 면 ~2
+//                 혼합(구 쪽으로 섞기)을 판에서만 켬 -> 모서리에서 두 면이 섞이는 것을 막음
+//   [D 계단 최소] dStairWidth : 표면 방향 폭 st 를 계단 한 칸 폭 L = 1/tan(alpha) 의 0.45 배 이상으로 (st ~ stMax 안에서)
+//   [통째]        dGatherEllip + K_Step2Cov : 법선만 쓰지 않고 공분산의 세 축 길이 비율을 그대로 커널 모양으로 씀
+//   빌드할 때는 .cu 로 바꿀 것. 수치 2, 4, 0.01, 0.0025, 0.75, 1.05, 0.45, 8 은 합성 실험에서 정한 임시값
+// (아래는 국제_v2 머리 주석)
+// cumian_국제_v2_진단평가세부 : GPU 커널 + 창구 함수 (내용은 .cu, 확장자만 .cpp. 빌드할 때는 .cu 로 바꿀 것)
 // 바뀐 것 (국제_v1_반복병합 대비) — 기존 커널의 계산은 그대로, 아래만 추가
 //   [0-2 폴백 표시] 렌더 법선 계산을 dNormalCov 로 떼어냄. K_RenderCov 에 markFallback 인자 : 1 이면 폴백 화소를 빨강으로, 폴백 화소 수를 셈
 //   [0-1 정량 평가] K_EvalCov / K_EvalG / K_EvalCD : 화소마다 (방법 법선) vs (원본 CT 를 약하게 평활한 볼륨의 중앙차분 = 기준 법선) 각도(도). 교점 없음 = -1
@@ -612,6 +634,479 @@ __global__ void K_Step2Detail(const int* lineStart, const short* linePos, const 
 	else atomicAdd(&stat[2 * iterCap + 1], 1.0f);
 }
 
+// ==================== (국제v3) 2차 커널의 크기·모양 정하기 ====================
+// (Q) 둥근 커널 (폭 s) 하나로 잰 rho = λ3/λ2.  점이 없으면 0
+__device__ float dRhoRound(const int* lineStart, const short* linePos, int x, int y, int z, float s) {
+	float n[3] = { 0, 0, 1 };          // 두 폭이 같으면 구 -> 방향은 아무거나
+	float C[6];
+	float W = dGatherAniso(lineStart, linePos, x, y, z, n, s, s, C);
+	if (W < 1e-6f) return 0.0f;
+	float lam[3], E[3][3];
+	int o[3];
+	dEigSorted(C, lam, E, o);
+	return (lam[1] > 0.0f) ? lam[2] / lam[1] : 1.0f;
+}
+
+// (Q) 배율비 q = sqrt(rho4) / sqrt(rho2).  판 ~0.5 (크게 보면 더 납작), 모서리 ~1 (크게 봐도 같음), 휜 면 ~2 (크게 보면 더 휨)
+//  계단만으로 생기는 rho = (0.2 / sigma)^2 을 먼저 뺌 : sigma 2 -> 0.01, sigma 4 -> 0.0025
+__device__ float dScaleRatio(const int* lineStart, const short* linePos, int x, int y, int z) {
+	float r2 = dRhoRound(lineStart, linePos, x, y, z, 2.0f) - 0.01f;
+	float r4 = dRhoRound(lineStart, linePos, x, y, z, 4.0f) - 0.0025f;
+	if (r2 < 1e-6f) r2 = 1e-6f;
+	if (r4 < 0.0f) r4 = 0.0f;
+	return sqrtf(r4 / r2);
+}
+
+// (c) 방향 상쇄 : 교차점마다 0 -> 1 로 넘어가는 방향 d (축마다 +1 또는 -1) 를 둥근 커널 (폭 s) 로 더함
+//  c = (축별 합의 크기를 모두 더한 것) / (전체 무게).  한 면 = 1, 앞면과 뒷면이 같은 무게로 맞서면 0
+//  얇은 판 : 앞면 (위), 뒷면 (아래) -> 지워짐 -> 작음.   모서리 : 좌우만 지워지고 위쪽은 남음 -> 큼
+__device__ float dCancel(const unsigned char* vol, const int* lineStart, const short* linePos, int x, int y, int z, float s) {
+	int xq[3] = { x, y, z };
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	int R = (int)(3.0f * s);
+	float inv2s2 = 1.0f / (2.0f * s * s);
+	float W = 0;                          // 전체 무게
+	float sum[3] = { 0, 0, 0 };           // 축별 방향 합
+	for (int a = 0; a < 3; a++) {
+		int b = (a + 1) % 3, c = (a + 2) % 3;
+		for (int pb = xq[b] - R; pb <= xq[b] + R; pb++)
+			for (int pc = xq[c] - R; pc <= xq[c] + R; pc++) {
+				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
+				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < xq[a] - R) continue;
+					if (i >= xq[a] + R) break;      // 오름차순
+					float ra = (float)(i - xq[a]) + 0.5f;
+					float rb = (float)(pb - xq[b]);
+					float rc = (float)(pc - xq[c]);
+					float r2 = ra * ra + rb * rb + rc * rc;
+					if (r2 > 9.0f * s * s) continue;
+					float wj = expf(-r2 * inv2s2);
+					int q0[3];
+					q0[a] = i; q0[b] = pb; q0[c] = pc;
+					float d = 1.0f - 2.0f * dVoxel(vol, q0[0], q0[1], q0[2]);   // 앞 격자점이 0 이면 +1 (0 -> 1), 1 이면 -1 (1 -> 0)
+					W += wj;
+					sum[a] += wj * d;
+				}
+			}
+	}
+	if (W < 1e-6f) return 1.0f;           // 점이 없으면 판이 아닌 것으로 봄
+	return (fabsf(sum[0]) + fabsf(sum[1]) + fabsf(sum[2])) / W;
+}
+
+// (D) 계단 한 칸 폭 L = 1 / tan(alpha), alpha = 법선과 가장 가까운 격자축 사이의 각.  폭 = 0.45 L 을 [st, stMax] 로 자름
+__device__ float dStairWidth(const float n0[3], float st, float stMax) {
+	float m = fmaxf(fabsf(n0[0]), fmaxf(fabsf(n0[1]), fabsf(n0[2])));   // cos(alpha)
+	float s2 = 1.0f - m * m;                                             // sin(alpha)^2
+	if (s2 < 1e-12f) s2 = 1e-12f;                                        // 축과 나란한 면 -> L 아주 큼 -> stMax
+	float w = 0.45f * m / sqrtf(s2);
+	if (w < st) w = st;
+	if (w > stMax) w = stMax;
+	return w;
+}
+
+// 2단계 (Q, D) : K_Step2 와 같은 반복. 다른 곳은 (D) 와 (Q) 두 군데뿐
+//  gate (v4) : 혼합을 어디서 허락하나.  0 = 어디서나 (기존), 1 = q 로 판이라 본 곳만, 2 = c 로 판이라 본 곳만, 3 = 아무 데서도 안 함, 4 = 1회차에만 (v5)
+//  stMax    : (D) 표면 방향 폭의 상한. st 와 같으면 (D) 꺼짐
+//  stat[2*iterCap + 0] += 1 : 판별한 격자점,  +1 : 그중 혼합을 절반 넘게 끈 격자점,  +2 : 마지막 회차에 (D) 로 폭이 넓어진 격자점
+__global__ void K_Step2Shape(const unsigned char* vol, const int* lineStart, const short* linePos, const float* covA, float* covB, int z,
+	float sn, float st, float sr, float rhoLo, float rhoHi, int iterMax, float epsDeg, int gate, float stMax, float* stat, int iterCap) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= VOLX * VOLY) return;
+	int x = id % VOLX, y = id / VOLX;
+	int idx = y * VOLX + x;
+	const float* A = covA + idx * 6;   // 1차 공분산 (읽기)
+	float* B = covB + idx * 6;         // 2차 공분산 (쓰기)
+	int nonzero = 0;
+	for (int k = 0; k < 6; k++)
+		if (A[k] != 0.0f) nonzero = 1;
+	if (nonzero == 0) return;
+
+	float ref[6];
+	for (int k = 0; k < 6; k++) ref[k] = A[k];
+	float keep = 1.0f;                 // 혼합을 남기는 비율. 1 = 그대로, 0 = 끔
+	if (gate == 3) keep = 0.0f;
+	int done = 0;                      // 판별은 격자점마다 많아야 한 번
+	float stLast = st;
+
+	for (int it = 0; it < iterMax; it++) {
+		float lam[3], E[3][3];
+		int o[3];
+		dEigSorted(ref, lam, E, o);
+		float n0[3] = { E[0][o[2]], E[1][o[2]], E[2][o[2]] };
+		float rho = (lam[1] > 0.0f) ? lam[2] / lam[1] : 1.0f;
+
+		// 혼합이 켜질 곳 (rho > rhoLo) 에서만 판별 : 나머지는 어차피 섞지 않으므로 결과가 같고 빠름
+		if ((gate == 1 || gate == 2) && done == 0 && rho > rhoLo) {
+			if (gate == 1) keep = 1.0f - dSmooth(0.75f, 1.05f, dScaleRatio(lineStart, linePos, x, y, z));
+			else           keep = 1.0f - dSmooth(0.25f, 0.35f, dCancel(vol, lineStart, linePos, x, y, z, 3.0f));
+			done = 1;
+			atomicAdd(&stat[2 * iterCap + 0], 1.0f);
+			if (keep < 0.5f) atomicAdd(&stat[2 * iterCap + 1], 1.0f);
+		}
+
+		// (D) 표면 방향 폭
+		float stD = dStairWidth(n0, st, stMax);
+		stLast = stD;
+
+		// 혼합 : dBlendWidth 와 같은 식, 비율에 keep 만 곱함
+		float s = dSmooth(rhoLo, rhoHi, rho) * keep;
+		float snU = sn + (sr - sn) * s;
+		float stU = stD + (sr - stD) * s;
+
+		float C[6];
+		float W = dGatherAniso(lineStart, linePos, x, y, z, n0, snU, stU, C);
+		if (W < 1e-6f) return;
+		for (int k = 0; k < 6; k++) B[k] = C[k];
+
+		// 회차별 변화각 (K_Step2 와 같음)
+		float lam1[3], E1[3][3];
+		int o1[3];
+		dEigSorted(C, lam1, E1, o1);
+		float d = fabsf(E1[0][o1[2]] * n0[0] + E1[1][o1[2]] * n0[1] + E1[2][o1[2]] * n0[2]);
+		if (d > 1.0f) d = 1.0f;
+		float angDeg = acosf(d) * 57.29578f;
+		atomicAdd(&stat[2 * it], angDeg);
+		atomicAdd(&stat[2 * it + 1], 1.0f);
+		if (angDeg < epsDeg) break;
+		if (gate == 4) keep = 0.0f;        // (국제v5) 1회차가 끝났으므로 2회차부터 섞지 않음
+		for (int k = 0; k < 6; k++) ref[k] = C[k];
+	}
+	if (stLast > st) atomicAdd(&stat[2 * iterCap + 2], 1.0f);
+}
+
+// ==================== (국제v6) 면 위 기준점 + 양쪽 넘침 게이트 ====================
+// 모든 좌표는 격자점 x 를 원점으로 하는 상대좌표 (단위 : 복셀)
+
+// 1차 (정육면체 창 R, 폭 sigma) 의 무게중심만 다시 구함. K_Step1 과 같은 점, 같은 무게. (1차 버퍼에는 공분산 6개만 있고 무게중심이 없어서)
+__device__ void dCentroid1(const int* lineStart, const short* linePos, int x, int y, int z, int R, float sigma, float cen[3]) {
+	int xq[3] = { x, y, z };
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	float inv2s2 = 1.0f / (2.0f * sigma * sigma);
+	float W = 0, M[3] = { 0, 0, 0 };
+	for (int a = 0; a < 3; a++) {
+		int b = (a + 1) % 3, c = (a + 2) % 3;
+		for (int pb = xq[b] - R; pb <= xq[b] + R; pb++)
+			for (int pc = xq[c] - R; pc <= xq[c] + R; pc++) {
+				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
+				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < xq[a] - R) continue;
+					if (i >= xq[a] + R) break;
+					float r[3];
+					r[a] = (float)(i - xq[a]) + 0.5f;
+					r[b] = (float)(pb - xq[b]);
+					r[c] = (float)(pc - xq[c]);
+					float wj = expf(-(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) * inv2s2);
+					W += wj;
+					M[0] += wj * r[0]; M[1] += wj * r[1]; M[2] += wj * r[2];
+				}
+			}
+	}
+	for (int k = 0; k < 3; k++) cen[k] = (W > 1e-6f) ? M[k] / W : 0.0f;
+}
+
+// 납작한 커널 모으기 : dGatherAniso 와 같은 식. 다른 곳은 (1) 무게를 재는 기준점이 격자점이 아니라 off, (2) 무게중심 cen 도 돌려줌
+//  off = (0,0,0) 이면 dGatherAniso 와 같은 결과
+__device__ float dGatherFace(const int* lineStart, const short* linePos, int x, int y, int z,
+	const float off[3], const float n0[3], float sn, float st, float C[6], float cen[3]) {
+	int xq[3] = { x, y, z };
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	float invSn2 = 1.0f / (sn * sn), invSt2 = 1.0f / (st * st);
+	float e[3];   // 3시그마 타원체를 덮는 상자 반폭
+	for (int k = 0; k < 3; k++)
+		e[k] = 3.0f * sqrtf(st * st + (sn * sn - st * st) * n0[k] * n0[k]);
+
+	float W = 0, M[3] = { 0, 0, 0 };
+	float Sxx = 0, Syy = 0, Szz = 0, Sxy = 0, Sxz = 0, Syz = 0;
+	for (int a = 0; a < 3; a++) {
+		int b = (a + 1) % 3, c = (a + 2) % 3;
+		int b0 = xq[b] + (int)ceilf(off[b] - e[b]), b1 = xq[b] + (int)floorf(off[b] + e[b]);
+		int c0 = xq[c] + (int)ceilf(off[c] - e[c]), c1 = xq[c] + (int)floorf(off[c] + e[c]);
+		int i0 = xq[a] + (int)floorf(off[a] - e[a]), i1 = xq[a] + (int)floorf(off[a] + e[a]);
+		for (int pb = b0; pb <= b1; pb++)
+			for (int pc = c0; pc <= c1; pc++) {
+				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
+				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < i0) continue;
+					if (i > i1) break;
+					int q0[3];
+					q0[a] = i; q0[b] = pb; q0[c] = pc;
+
+					// 교차점 위치 - 기준점
+					float r[3];
+					r[0] = (float)(q0[0] - x); r[1] = (float)(q0[1] - y); r[2] = (float)(q0[2] - z);
+					r[a] += 0.5f;
+					r[0] -= off[0]; r[1] -= off[1]; r[2] -= off[2];
+
+					float rn = r[0] * n0[0] + r[1] * n0[1] + r[2] * n0[2];
+					float r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+					float qm = rn * rn * invSn2 + (r2 - rn * rn) * invSt2;
+					if (qm > 9.0f) continue;
+
+					float wj = expf(-0.5f * qm);
+					W += wj;
+					M[0] += wj * r[0]; M[1] += wj * r[1]; M[2] += wj * r[2];
+					Sxx += wj * r[0] * r[0]; Syy += wj * r[1] * r[1]; Szz += wj * r[2] * r[2];
+					Sxy += wj * r[0] * r[1]; Sxz += wj * r[0] * r[2]; Syz += wj * r[1] * r[2];
+				}
+			}
+	}
+	if (W < 1e-6f) return W;
+	float iW = 1.0f / W;
+	float px = M[0] * iW, py = M[1] * iW, pz = M[2] * iW;
+	C[0] = Sxx * iW - px * px;
+	C[1] = Syy * iW - py * py;
+	C[2] = Szz * iW - pz * pz;
+	C[3] = Sxy * iW - px * py;
+	C[4] = Sxz * iW - px * pz;
+	C[5] = Syz * iW - py * pz;
+	cen[0] = off[0] + px; cen[1] = off[1] + py; cen[2] = off[2] + pz;   // 다시 격자점 원점으로
+	return W;
+}
+
+// 납작한 커널을 iterMax 회 반복. 섞기 없음
+//  useFace = 1 : 회차마다 기준점을 면 위로  off = n (n · (무게중심 - 격자점)).   0 : 격자점 그대로
+//  돌려주는 값 : 마지막 공분산 C, 마지막 법선 n1, 마지막 기준점 off.  반환 0 = 점이 하나도 없었음
+__device__ int dRefineFace(const int* lineStart, const short* linePos, int x, int y, int z, const float A[6], const float cen1[3],
+	float sn, float st, int iterMax, float epsDeg, int useFace, float C[6], float n1[3], float off[3], float* stat) {
+	float ref[6], cen[3];
+	for (int k = 0; k < 6; k++) ref[k] = A[k];
+	for (int k = 0; k < 3; k++) { cen[k] = cen1[k]; off[k] = 0.0f; }
+	int ok = 0;
+	for (int it = 0; it < iterMax; it++) {
+		float lam[3], E[3][3];
+		int o[3];
+		dEigSorted(ref, lam, E, o);
+		float n0[3] = { E[0][o[2]], E[1][o[2]], E[2][o[2]] };
+
+		if (useFace) {   // 법선 방향으로만 옮김 (표면 방향으로는 격자점 자리 그대로)
+			float h = n0[0] * cen[0] + n0[1] * cen[1] + n0[2] * cen[2];
+			for (int k = 0; k < 3; k++) off[k] = n0[k] * h;
+		}
+
+		float T[6];
+		float W = dGatherFace(lineStart, linePos, x, y, z, off, n0, sn, st, T, cen);
+		if (W < 1e-6f) return ok;                    // 점이 없으면 직전 회차 결과를 씀
+		for (int k = 0; k < 6; k++) C[k] = T[k];
+		ok = 1;
+
+		float lam1[3], E1[3][3];
+		int o1[3];
+		dEigSorted(C, lam1, E1, o1);
+		for (int k = 0; k < 3; k++) n1[k] = E1[k][o1[2]];
+		float d = fabsf(n1[0] * n0[0] + n1[1] * n0[1] + n1[2] * n0[2]);
+		if (d > 1.0f) d = 1.0f;
+		float angDeg = acosf(d) * 57.29578f;
+		if (stat) { atomicAdd(&stat[2 * it], angDeg); atomicAdd(&stat[2 * it + 1], 1.0f); }
+		if (angDeg < epsDeg) break;
+		for (int k = 0; k < 6; k++) ref[k] = C[k];
+	}
+	return ok;
+}
+
+// 양쪽 넘침 게이트 : (위로 넘친 점이 있다) AND (아래로 넘친 점이 있다) 이면 1
+//  넘침 = 기준점에서 법선 방향으로 3 sn (= 1.8, 납작한 커널의 두께) 보다 멀리 나간 교차점
+//  보는 범위 = 표면 방향 2 st, 법선 방향 2 st [Claude 임시값, 합성 실험에서 쓴 값]
+//  이 면과 같은 쪽을 보는 점만 셈 : 얇은 판의 뒷면은 반대쪽을 보므로 넘침으로 치지 않음
+__device__ int dOverflowBoth(const unsigned char* vol, const int* lineStart, const short* linePos, int x, int y, int z,
+	const float off[3], const float n[3], float sn, float st) {
+	int xq[3] = { x, y, z };
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	float R = 2.0f * st, lim = 3.0f * sn;
+	float e[3];   // 반지름 R, 반높이 R 인 원기둥을 덮는 상자 반폭
+	for (int k = 0; k < 3; k++) {
+		float t = 1.0f - n[k] * n[k];
+		if (t < 0.0f) t = 0.0f;
+		e[k] = R * (fabsf(n[k]) + sqrtf(t));
+	}
+	float side = 0.0f;                 // 이 면이 보는 쪽 (가까운 점들의 방향 합)
+	int up[2] = { 0, 0 }, dn[2] = { 0, 0 };   // [0] = n 과 반대쪽을 보는 점, [1] = n 쪽을 보는 점
+	for (int a = 0; a < 3; a++) {
+		int b = (a + 1) % 3, c = (a + 2) % 3;
+		int b0 = xq[b] + (int)ceilf(off[b] - e[b]), b1 = xq[b] + (int)floorf(off[b] + e[b]);
+		int c0 = xq[c] + (int)ceilf(off[c] - e[c]), c1 = xq[c] + (int)floorf(off[c] + e[c]);
+		int i0 = xq[a] + (int)floorf(off[a] - e[a]), i1 = xq[a] + (int)floorf(off[a] + e[a]);
+		for (int pb = b0; pb <= b1; pb++)
+			for (int pc = c0; pc <= c1; pc++) {
+				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
+				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < i0) continue;
+					if (i > i1) break;
+					int q0[3];
+					q0[a] = i; q0[b] = pb; q0[c] = pc;
+					float r[3];
+					r[0] = (float)(q0[0] - x) - off[0]; r[1] = (float)(q0[1] - y) - off[1]; r[2] = (float)(q0[2] - z) - off[2];
+					r[a] += 0.5f;
+					float h = r[0] * n[0] + r[1] * n[1] + r[2] * n[2];           // 법선 방향 높이
+					float t2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] - h * h;    // 표면 방향 거리의 제곱
+					if (t2 > R * R || fabsf(h) > R) continue;
+
+					// 점이 보는 쪽 : 앞 격자점이 1 이면 바깥은 +축, 0 이면 -축. 법선과의 내적 부호로 두 무리로 나눔
+					float o = (dVoxel(vol, q0[0], q0[1], q0[2]) == 1 ? 1.0f : -1.0f) * n[a];
+					side += o * expf(-0.5f * (t2 / (st * st) + h * h / (sn * sn)));
+					if (o == 0.0f) continue;
+					int g = (o > 0.0f) ? 1 : 0;
+					if (h > lim) up[g] = 1;
+					if (h < -lim) dn[g] = 1;
+				}
+			}
+	}
+	if (side == 0.0f) return 0;
+	int g = (side > 0.0f) ? 1 : 0;
+	return (up[g] == 1 && dn[g] == 1) ? 1 : 0;   // AND
+}
+
+// 2단계 (국제v6)
+//  mode : 0 = 둘 다 끔 (nb 와 같아야 함, 검증 항목),  1 = 면 위 기준점,  2 = 게이트,  3 = 둘 다
+//  게이트가 켜진 격자점은 표면 방향 폭을 stSmall 로 줄여 1차 공분산부터 다시 반복
+//  stat[2*iterCap + 0] += 1 : 게이트를 잰 격자점,  +1 : 그중 켜진 격자점
+__global__ void K_Step2Face(const unsigned char* vol, const int* lineStart, const short* linePos, const float* covA, float* covB, int z,
+	int R1, float sigma1, float sn, float st, float stSmall, int iterMax, float epsDeg, int mode, float* stat, int iterCap) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= VOLX * VOLY) return;
+	int x = id % VOLX, y = id / VOLX;
+	int idx = y * VOLX + x;
+	const float* A = covA + idx * 6;   // 1차 공분산 (읽기)
+	float* B = covB + idx * 6;         // 2차 공분산 (쓰기)
+	int nonzero = 0;
+	for (int k = 0; k < 6; k++)
+		if (A[k] != 0.0f) nonzero = 1;
+	if (nonzero == 0) return;
+
+	int useFace = mode & 1, useGate = (mode >> 1) & 1;
+	float cen1[3] = { 0, 0, 0 };
+	if (useFace) dCentroid1(lineStart, linePos, x, y, z, R1, sigma1, cen1);
+
+	// 1) 넓은 커널 st 로 반복
+	float C[6], n[3], off[3];
+	if (dRefineFace(lineStart, linePos, x, y, z, A, cen1, sn, st, iterMax, epsDeg, useFace, C, n, off, stat) == 0) return;
+
+	// 2) 게이트 : 위아래로 다 넘치면 좁은 커널 stSmall 로 처음부터 다시
+	if (useGate) {
+		atomicAdd(&stat[2 * iterCap + 0], 1.0f);
+		if (dOverflowBoth(vol, lineStart, linePos, x, y, z, off, n, sn, st) == 1) {
+			atomicAdd(&stat[2 * iterCap + 1], 1.0f);
+			float C2[6], n2[3], off2[3];
+			if (dRefineFace(lineStart, linePos, x, y, z, A, cen1, sn, stSmall, iterMax, epsDeg, useFace, C2, n2, off2, 0) == 1)
+				for (int k = 0; k < 6; k++) C[k] = C2[k];
+		}
+	}
+	for (int k = 0; k < 6; k++) B[k] = C[k];
+}
+
+// (통째) 세 축 e1, e2, e3 과 폭 s1, s2, s3 을 모두 따로 쓰는 타원체 모으기. V 의 행 = 축. 나머지는 dGatherAniso 와 같음
+__device__ float dGatherEllip(const int* lineStart, const short* linePos, int x, int y, int z,
+	float V[3][3], const float s[3], float C[6]) {
+	int xq[3] = { x, y, z };
+	int DIM[3] = { VOLX, VOLY, VOLZ };
+	float e[3];   // 3시그마 타원체를 덮는 상자 반폭
+	for (int k = 0; k < 3; k++)
+		e[k] = 3.0f * sqrtf(s[0] * s[0] * V[0][k] * V[0][k] + s[1] * s[1] * V[1][k] * V[1][k] + s[2] * s[2] * V[2][k] * V[2][k]);
+
+	float W = 0, M[3] = { 0, 0, 0 };
+	float Sxx = 0, Syy = 0, Szz = 0, Sxy = 0, Sxz = 0, Syz = 0;
+	for (int a = 0; a < 3; a++) {
+		int b = (a + 1) % 3, c = (a + 2) % 3;
+		int Kb = (int)floorf(e[b]);
+		int Kc = (int)floorf(e[c]);
+		int i0 = (int)floorf(xq[a] - e[a]);
+		int i1 = (int)floorf(xq[a] + e[a]);
+		for (int pb = xq[b] - Kb; pb <= xq[b] + Kb; pb++)
+			for (int pc = xq[c] - Kc; pc <= xq[c] + Kc; pc++) {
+				if (pb < 0) continue; if (pb > DIM[b] - 1) continue;
+				if (pc < 0) continue; if (pc > DIM[c] - 1) continue;
+				int line = dLineBase(a) + pc * DIM[b] + pb;
+				for (int k = lineStart[line]; k < lineStart[line + 1]; k++) {
+					int i = linePos[k];
+					if (i < i0) continue;
+					if (i > i1) break;
+					int q0[3];
+					q0[a] = i; q0[b] = pb; q0[c] = pc;
+					float r[3];
+					r[0] = (float)(q0[0] - x); r[1] = (float)(q0[1] - y); r[2] = (float)(q0[2] - z);
+					r[a] += 0.5f;
+					float qm = 0;
+					for (int m = 0; m < 3; m++) {
+						float t = (r[0] * V[m][0] + r[1] * V[m][1] + r[2] * V[m][2]) / s[m];
+						qm += t * t;
+					}
+					if (qm > 9.0f) continue;
+					float wj = expf(-0.5f * qm);
+					W += wj;
+					M[0] += wj * r[0]; M[1] += wj * r[1]; M[2] += wj * r[2];
+					Sxx += wj * r[0] * r[0]; Syy += wj * r[1] * r[1]; Szz += wj * r[2] * r[2];
+					Sxy += wj * r[0] * r[1]; Sxz += wj * r[0] * r[2]; Syz += wj * r[1] * r[2];
+				}
+			}
+	}
+	if (W < 1e-6f) return W;
+	float iW = 1.0f / W;
+	float px = M[0] * iW, py = M[1] * iW, pz = M[2] * iW;
+	C[0] = Sxx * iW - px * px;
+	C[1] = Syy * iW - py * py;
+	C[2] = Szz * iW - pz * pz;
+	C[3] = Sxy * iW - px * py;
+	C[4] = Sxz * iW - px * pz;
+	C[5] = Syz * iW - py * pz;
+	return W;
+}
+
+// 2단계 (통째) : 폭_k = st * sqrt(λk / λ1), 최소 sn.  가장 긴 축이 늘 st. 혼합 없음 (모양이 저절로 둥글어지거나 납작해짐)
+__global__ void K_Step2Cov(const int* lineStart, const short* linePos, const float* covA, float* covB, int z,
+	float sn, float st, int iterMax, float epsDeg, float* stat) {
+	int id = blockIdx.x * blockDim.x + threadIdx.x;
+	if (id >= VOLX * VOLY) return;
+	int x = id % VOLX, y = id / VOLX;
+	int idx = y * VOLX + x;
+	const float* A = covA + idx * 6;
+	float* B = covB + idx * 6;
+	int nonzero = 0;
+	for (int k = 0; k < 6; k++)
+		if (A[k] != 0.0f) nonzero = 1;
+	if (nonzero == 0) return;
+
+	float ref[6];
+	for (int k = 0; k < 6; k++) ref[k] = A[k];
+	for (int it = 0; it < iterMax; it++) {
+		float lam[3], E[3][3];
+		int o[3];
+		dEigSorted(ref, lam, E, o);
+		float V[3][3], s[3];
+		for (int m = 0; m < 3; m++) {
+			for (int k = 0; k < 3; k++) V[m][k] = E[k][o[m]];
+			float t = (lam[0] > 0.0f) ? lam[m] / lam[0] : 0.0f;
+			if (t < 0.0f) t = 0.0f;            // 반올림으로 아주 작은 음수가 나올 때
+			s[m] = fmaxf(sn, st * sqrtf(t));
+		}
+		float C[6];
+		float W = dGatherEllip(lineStart, linePos, x, y, z, V, s, C);
+		if (W < 1e-6f) return;
+		for (int k = 0; k < 6; k++) B[k] = C[k];
+
+		float lam1[3], E1[3][3];
+		int o1[3];
+		dEigSorted(C, lam1, E1, o1);
+		float d = fabsf(E1[0][o1[2]] * V[2][0] + E1[1][o1[2]] * V[2][1] + E1[2][o1[2]] * V[2][2]);
+		if (d > 1.0f) d = 1.0f;
+		float angDeg = acosf(d) * 57.29578f;
+		atomicAdd(&stat[2 * it], angDeg);
+		atomicAdd(&stat[2 * it + 1], 1.0f);
+		if (angDeg < epsDeg) break;
+		for (int k = 0; k < 6; k++) ref[k] = C[k];
+	}
+}
+
 // ==================== (exp4) 렌더 : 모든 방법이 같은 표면·같은 조명을 쓰고 법선만 다름 ====================
 // 구조 : 방법마다 커널 하나 (커널 안에 방법을 고르는 분기 없음)
 //   K_RenderCov  : 협대역 공분산 보간 -> 고유분해 (제안. v2 의 K_Render 와 같은 계산)
@@ -1093,4 +1588,23 @@ void GpuInitPhi(const unsigned char* d_vol, float* d_phi, size_t n) {
 }
 void GpuWhitStep(const float* d_p, float* d_q, const unsigned char* d_vol, float dt, size_t n) {
 	K_WhitStep << <(unsigned)((n + 255) / 256), 256 >> > (d_p, d_q, d_vol, dt);
+}
+// (국제v3) Q, D
+void GpuStep2Shape(const unsigned char* d_vol, const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
+	float sn, float st, float sr, float rhoLo, float rhoHi, int iterMax, float epsDeg, int gate, float stMax, float* d_stat, int iterCap) {
+	int n = hVOLX * hVOLY;
+	K_Step2Shape << <(n + 255) / 256, 256 >> > (d_vol, d_lineStart, d_linePos, d_Aslice, d_Bslice, z, sn, st, sr, rhoLo, rhoHi, iterMax, epsDeg, gate, stMax, d_stat, iterCap);
+}
+// (국제v3) 통째
+void GpuStep2Cov(const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
+	float sn, float st, int iterMax, float epsDeg, float* d_stat) {
+	int n = hVOLX * hVOLY;
+	K_Step2Cov << <(n + 255) / 256, 256 >> > (d_lineStart, d_linePos, d_Aslice, d_Bslice, z, sn, st, iterMax, epsDeg, d_stat);
+}
+
+// (국제v6) 면 위 기준점 + 양쪽 넘침 게이트
+void GpuStep2Face(const unsigned char* d_vol, const int* d_lineStart, const short* d_linePos, const float* d_Aslice, float* d_Bslice, int z,
+	int R1, float sigma1, float sn, float st, float stSmall, int iterMax, float epsDeg, int mode, float* d_stat, int iterCap) {
+	int n = hVOLX * hVOLY;
+	K_Step2Face << <(n + 255) / 256, 256 >> > (d_vol, d_lineStart, d_linePos, d_Aslice, d_Bslice, z, R1, sigma1, sn, st, stSmall, iterMax, epsDeg, mode, d_stat, iterCap);
 }
